@@ -12,8 +12,9 @@ permissions:
 
 jobs:
   releaser:
-    if: github.ref != 'refs/heads/v2'
     runs-on: ubuntu-latest
+    outputs:
+      release_type: ${{ steps.release_type.outputs.type }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -86,9 +87,9 @@ jobs:
             -c "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y upx && git config --global --add safe.directory '*' && goreleaser release --clean"
 
   notify:
-    if: github.ref != 'refs/heads/v2'
     runs-on: ubuntu-latest
     needs: [releaser]
+    if: needs.releaser.outputs.release_type == 'stable'
     permissions:
       contents: read
     steps:
