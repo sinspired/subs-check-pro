@@ -33,22 +33,24 @@ import (
 )
 
 const (
-	DefaultPort     = ":8199"
-	LogTimeFormat   = "2006-01-02 15:04:05"
-	MaxLogLines     = 100
-	ShareDirName    = "more"
-	TemplatePattern = "templates/*.html"
-	StaticPrefix    = "/static"
-	AdminPath       = "/admin"
-	SubPath         = "/sub"
-	SharePath       = "/share"
-	PublicPath      = "/more"
-	FilesPath       = "/files"
-	AnalysisPath    = "/analysis"
-	SubInfoPath     = substore.SubInfoPath
-	APIAuthHeader   = "X-API-Key"
-	HeaderFromCheck = "X-From-Subs-Check-pro"
-	QueryFromCheck  = "from_subs_check_pro"
+	DefaultPort         = ":8199"
+	LogTimeFormat       = "2006-01-02 15:04:05"
+	DefaultLogLines     = 300  // 默认接口返回日志行数
+	MaxLogLines         = 1000 // 保留常规上限常量
+	MaxDownloadLogLines = 5000 // 下载完整日志时后端允许返回的最大行数
+	ShareDirName        = "more"
+	TemplatePattern     = "templates/*.html"
+	StaticPrefix        = "/static"
+	AdminPath           = "/admin"
+	SubPath             = "/sub"
+	SharePath           = "/share"
+	PublicPath          = "/more"
+	FilesPath           = "/files"
+	AnalysisPath        = "/analysis"
+	SubInfoPath         = substore.SubInfoPath
+	APIAuthHeader       = "X-API-Key"
+	HeaderFromCheck     = "X-From-Subs-Check-pro"
+	QueryFromCheck      = "from_subs_check_pro"
 )
 
 // publicStaticFileList 公共规则文件入口，无需鉴权
@@ -685,7 +687,22 @@ func (app *App) getLogs(c *gin.Context) {
 		return
 	}
 
-	lines, err := ReadLastNLines(logPath, MaxLogLines)
+	limit := DefaultLogLines
+	fullParam := c.Query("full")
+	limitParam := c.Query("limit")
+	if fullParam == "1" || strings.EqualFold(fullParam, "true") || strings.EqualFold(limitParam, "max") {
+		limit = MaxDownloadLogLines
+	} else if limitParam != "" {
+		if parsed, parseErr := strconv.Atoi(limitParam); parseErr == nil && parsed > 0 {
+			if parsed > MaxDownloadLogLines {
+				limit = MaxDownloadLogLines
+			} else {
+				limit = parsed
+			}
+		}
+	}
+
+	lines, err := ReadLastNLines(logPath, limit)
 
 	if err != nil {
 		// 自动清理损坏日志
@@ -785,6 +802,9 @@ func (app *App) getSingboxVersions(c *gin.Context) {
 
 // ReadLastNLines 读取最新日志
 func ReadLastNLines(filePath string, n int) ([]string, error) {
+	if n <= 0 {
+		n = DefaultLogLines
+	}
 	file, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
