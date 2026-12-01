@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"slices"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -73,6 +74,20 @@ type NotifyRequest struct {
 // GUI 通过 Wails3 NotificationService 发送系统托盘通知。
 // 未注入时（CLI / Docker 模式）保持 nil，无副作用。
 var OSNotifyHook func(title, body string)
+
+// OSNotifyEventHook 供 GUI 注入结构化系统通知回调（按 NotifyKind 路由交互式通知）。
+// 未设置时自动回退到 OSNotifyHook。
+var OSNotifyEventHook func(kind NotifyKind, title, body, link string)
+
+func emitOSNotify(kind NotifyKind, title, body, link string) {
+	if OSNotifyEventHook != nil {
+		OSNotifyEventHook(kind, title, body, link)
+		return
+	}
+	if OSNotifyHook != nil {
+		OSNotifyHook(title, body)
+	}
+}
 
 // clientCache 按 proxyURL 缓存 HTTP 客户端，避免重复创建，实现连接复用
 var clientCache sync.Map
@@ -526,13 +541,7 @@ func DoHTTPGetWithFallback(targetURL string, directClient *http.Client) (string,
 		if attempt < maxRetries-1 && !isLocal && !probed && (p != "" || len(localProxies) == 1) {
 			probed = true
 			if newProxy := EnsureSysProxy(30 * time.Second); newProxy != "" && newProxy != p {
-				exists := false
-				for _, exist := range localProxies {
-					if exist == newProxy {
-						exists = true
-						break
-					}
-				}
+				exists := slices.Contains(localProxies, newProxy)
 				if !exists {
 					localProxies = append(localProxies, newProxy)
 					forceNextProxy = newProxy
@@ -567,9 +576,7 @@ func SendNotifyCheckResult(length int, checkTrafficTotal string) {
 	}
 
 	// GUI 系统通知（Wails3 NotificationService）
-	if OSNotifyHook != nil {
-		OSNotifyHook(title, body)
-	}
+	emitOSNotify(NotifyNodeStatus, title, body, "")
 
 	broadcastNotify(NotifyNodeStatus, title, body, "")
 }
@@ -595,10 +602,7 @@ func SendNotifySubStoreAssets(frontendUpdated bool, frontendVer string, backendU
 
 	body := strings.Join(lines, "  \n")
 
-	// GUI 系统通知（Wails3 NotificationService）
-	if OSNotifyHook != nil {
-		OSNotifyHook(title, body)
-	}
+	emitOSNotify(NotifySubStoreAssetsUpdate, title, body, "")
 
 	// 发送通知
 	broadcastNotify(NotifySubStoreAssetsUpdate, title, body, "")
@@ -610,6 +614,7 @@ func SendNotifyGeoDBUpdate(version string) {
 	body := "🌍 MMDB 数据库：" + version +
 		"  \n🕒 " + GetCurrentTime()
 
+	emitOSNotify(NotifyGeoDBUpdate, title, body, "")
 	broadcastNotify(NotifyGeoDBUpdate, title, body, "")
 }
 
