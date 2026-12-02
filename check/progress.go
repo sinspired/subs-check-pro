@@ -65,9 +65,9 @@ func NewProgressTracker(total int) *ProgressTracker {
 	// 默认阶段名（根据配置）
 	mode := config.GlobalConfig.ProgressMode
 	if mode == "stage" {
-		CurrentStepName.Store("测活")
+		CurrentStepName.Store("节点测活")
 	} else {
-		CurrentStepName.Store("进度")
+		CurrentStepName.Store("检测中")
 	}
 
 	return pt
@@ -287,7 +287,7 @@ func (pt *ProgressTracker) refreshStage() {
 
 	switch stage {
 	case 0: // 存活检测阶段
-		CurrentStepName.Store("测活")
+		CurrentStepName.Store("节点测活")
 		total := uint32(pt.totalJobs.Load())
 		// 如果在测活阶段就停止了（比如强制停止），修正总数显示
 		if ForceClose.Load() || Successlimited.Load() {
@@ -303,7 +303,7 @@ func (pt *ProgressTracker) refreshStage() {
 		Progress.Store(done)
 
 	case 1: // 测速阶段
-		CurrentStepName.Store("测速")
+		CurrentStepName.Store("下载测速")
 		// 分母：上一阶段(Alive)的成功数
 		total := uint32(pt.aliveSuccess.Load())
 		if total == 0 {
@@ -318,7 +318,7 @@ func (pt *ProgressTracker) refreshStage() {
 		Progress.Store(done)
 
 	case 2: // 媒体检测阶段
-		CurrentStepName.Store("媒体")
+		CurrentStepName.Store("媒体解锁")
 		// 分母：上一阶段的成功数
 		var base int32
 		if speedON {

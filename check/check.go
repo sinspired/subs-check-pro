@@ -530,7 +530,7 @@ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, []map[string]an
 		}
 	}()
 
-	CurrentStepName.Store("进度")
+	CurrentStepName.Store("检测中")
 
 	// 启动本机网络健康探针：独立于代理，直连探测本机网络是否被检测流量拖垮。
 	// 使用独立 ctx，不随「达到成功数量限制」的 cancel 提前停止，检测收尾后统一关闭。
