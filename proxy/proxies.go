@@ -473,7 +473,7 @@ func GetProxies(progressCallback func(stepName string, done, total, available in
 	var fetchedCount atomic.Int32
 	var validSubsCount atomic.Int32
 	if progressCallback != nil {
-		progressCallback("获取订阅", 0, len(subUrls), 0)
+		progressCallback("拉取并解析订阅", 0, len(subUrls), 0)
 	}
 
 	for _, subURL := range subUrls {
@@ -489,7 +489,7 @@ func GetProxies(progressCallback func(stepName string, done, total, available in
 				validSubsCount.Add(1)
 			}
 			if progressCallback != nil {
-				progressCallback("获取订阅", int(fetchedCount.Add(1)), len(subUrls), int(validSubsCount.Load()))
+				progressCallback("拉取并解析订阅", int(fetchedCount.Add(1)), len(subUrls), int(validSubsCount.Load()))
 			}
 		}(subURL, tag, isSucced, isHistory)
 	}
@@ -533,10 +533,10 @@ func GetProxies(progressCallback func(stepName string, done, total, available in
 
 	totalSubSizeStr := utils.FormatTraffic(totalSubSize)
 
-	slog.Info("获取订阅", "总数", len(subUrls), "可用", int(validSubsCount.Load()), "大小", totalSubSizeStr)
+	slog.Info("订阅处理完成", "总数", len(subUrls), "可用", int(validSubsCount.Load()), "大小", totalSubSizeStr)
 
 	// 打印去重统计日志
-	slog.Info("节点解析",
+	slog.Info("节点解析统计",
 		"合计", rawCount,
 		"结果", len(finalProxies),
 		"去重", rawCount-len(finalProxies),
@@ -563,9 +563,9 @@ func resolveSubUrls(progressCallback func(stepName string, done, total, availabl
 	urls = append(urls, config.GlobalConfig.SubUrls...)
 
 	if len(config.GlobalConfig.SubUrlsRemote) != 0 {
-		slog.Info("拉取远程订阅")
+		slog.Info("合并远程订阅列表")
 		if progressCallback != nil {
-			progressCallback("拉取远程订阅", 0, len(config.GlobalConfig.SubUrlsRemote), 0)
+			progressCallback("合并远程订阅列表", 0, len(config.GlobalConfig.SubUrlsRemote), 0)
 		}
 		var fetched int
 		var valid int
@@ -605,11 +605,11 @@ func resolveSubUrls(progressCallback func(stepName string, done, total, availabl
 			}
 			fetched++
 			if progressCallback != nil {
-				progressCallback("拉取远程订阅", fetched, len(config.GlobalConfig.SubUrlsRemote), valid)
+				progressCallback("合并远程订阅列表", fetched, len(config.GlobalConfig.SubUrlsRemote), valid)
 			}
 		}
 	} else {
-		slog.Info("拉取订阅列表")
+		slog.Info("读取本地订阅列表")
 	}
 
 	requiredListenPort := strings.TrimSpace(strings.TrimPrefix(config.GlobalConfig.ListenPort, ":"))
