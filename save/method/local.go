@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/sinspired/subs-check-pro/v3/config"
 	"github.com/sinspired/subs-check-pro/v3/utils"
@@ -18,8 +19,9 @@ const (
 
 // LocalSaver 处理本地文件保存的结构体
 type LocalSaver struct {
-	BasePath   string
-	OutputPath string
+	BasePath         string
+	OutputPath       string
+	outputDirLogOnce sync.Once
 }
 
 // NewLocalSaver 创建新的本地保存器
@@ -64,24 +66,28 @@ func SaveToLocal(yamlData []byte, filename string) error {
 
 // Save 执行保存操作
 func (ls *LocalSaver) Save(yamlData []byte, filename string) error {
-	// 确保输出目录存在
-	if err := ls.ensureOutputDir(); err != nil {
-		return fmt.Errorf("创建输出目录失败: %w", err)
-	}
-
 	// 验证输入参数
 	if err := ls.validateInput(yamlData, filename); err != nil {
 		return err
 	}
 
-	// 构建文件路径并保存
-	filepath := filepath.Join(ls.OutputPath, filename)
-
-	if err := os.WriteFile(filepath, yamlData, fileMode); err != nil {
-		return fmt.Errorf("写入文件失败 [%s]: %w", filename, err)
+	// 确保输出目录存在
+	if err := ls.ensureOutputDir(); err != nil {
+		return fmt.Errorf("创建输出目录失败: %w", err)
 	}
-	slog.Info("保存本地成功", "路径", filepath)
 
+	// 同一个保存器只输出一次保存目录
+	ls.outputDirLogOnce.Do(func() {
+		slog.Info("本地文件保存目录", "路径", ls.OutputPath)
+	})
+
+	// 写入文件
+	filePath := filepath.Join(ls.OutputPath, filename)
+	if err := os.WriteFile(filePath, yamlData, fileMode); err != nil {
+		return fmt.Errorf("本地文件写入失败 [%s]: %w", filename, err)
+	}
+
+	slog.Info("本地文件保存成功", "文件", filename)
 	return nil
 }
 
