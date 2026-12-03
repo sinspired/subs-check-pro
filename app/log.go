@@ -56,7 +56,7 @@ func InitLoggerFile() (slog.Handler, error) {
 		Filename:   logPath,
 		MaxSize:    10,
 		MaxBackups: 3,
-		MaxAge:     7,
+		MaxAge:     14,
 	}
 
 	// 文件输出强制无颜色
