@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -199,6 +200,7 @@ func DeduplicateNodes(nodes []map[string]any) []map[string]any {
 		return nodes
 	}
 	seen := make(map[string]struct{}, len(nodes))
+	nameCount := make(map[string]int) // 用于记录每个 name 出现的次数
 	out := nodes[:0]
 	for _, n := range nodes {
 		k := NodeKey(n)
@@ -206,7 +208,6 @@ func DeduplicateNodes(nodes []map[string]any) []map[string]any {
 			continue
 		}
 		seen[k] = struct{}{}
-		nameCount := make(map[string]int) // 用于记录每个 name 出现的次数
 
 		// 检查并处理重名问题
 		if nameRaw, ok := n["name"]; ok {
@@ -254,12 +255,39 @@ func cleanDomain(s string) string {
 	return strings.ToLower(s)
 }
 
-// cleanPath 移除 ? 及其后面的 Query 参数
+// cleanPath 移除无关 Query 参数，但保留 proxyip。
+// proxyip 指定了实际访问目标使用的代理 IP，属于节点身份的一部分。
 func cleanPath(path string) string {
-	if before, _, ok := strings.Cut(path, "?"); ok {
-		return before
+	cleanPath, rawQuery, hasQuery := strings.Cut(path, "?")
+	if !hasQuery {
+		return path
 	}
-	return path
+
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		// Query 格式异常时保留原始路径，避免丢失可能存在的 proxyip 差异。
+		return path
+	}
+
+	proxyIPs := query["proxyip"]
+	if len(proxyIPs) == 0 {
+		return cleanPath
+	}
+
+	var params []string
+	for _, proxyIP := range proxyIPs {
+		proxyIP = strings.ToLower(strings.TrimSpace(proxyIP))
+		if proxyIP == "" {
+			continue
+		}
+		params = append(params, "proxyip="+url.QueryEscape(proxyIP))
+	}
+
+	if len(params) == 0 {
+		return cleanPath
+	}
+
+	return cleanPath + "?" + strings.Join(params, "&")
 }
 
 func writeStringWithPrefix(sb *strings.Builder, m map[string]any, key, prefix string) bool {
