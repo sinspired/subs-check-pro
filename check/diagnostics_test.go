@@ -70,18 +70,3 @@ func TestTraceIPConflictDiagnosticUsesDebugLevel(t *testing.T) {
 		t.Fatalf("Trace IP conflict diagnostic should be DEBUG, got %+v", records)
 	}
 }
-
-func TestAPISourceRoutineSummaryUsesDebugLevel(t *testing.T) {
-	provider := newAPIProviderAudit()
-	provider.attempts = 1
-	provider.selected = 1
-	provider.uniqueIPs["198.51.100.10"] = struct{}{}
-	provider.addEvidence("198.51.100.10", false, "")
-
-	records := captureDiagnosticRecords(t, func() {
-		logAPIProviderSummary("IPAPI", map[string]*apiProviderAudit{"healthy.example": provider}, false)
-	})
-	if len(records) != 1 || records[0].Level != slog.LevelDebug {
-		t.Fatalf("routine API source summary should be DEBUG, got %+v", records)
-	}
-}

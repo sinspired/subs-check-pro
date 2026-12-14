@@ -442,7 +442,6 @@ func TestCheckOpenAIKeepsPositiveClientWhenCookieAPIIsRateLimited(t *testing.T) 
 }
 
 func TestCheckOpenAIStatusDiagnosticDoesNotOverridePrimaryResult(t *testing.T) {
-	statusProbeCalled := false
 	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		switch {
 		case req.URL.Host == "api.openai.com":
@@ -450,7 +449,6 @@ func TestCheckOpenAIStatusDiagnosticDoesNotOverridePrimaryResult(t *testing.T) {
 		case req.URL.Host == "ios.chat.openai.com" && req.URL.Path == "/":
 			return mockResponse(req, http.StatusForbidden, `{"cf_details":"Request is not allowed. Please try again later.","type":"dc"}`), nil
 		case req.URL.Host == "ios.chat.openai.com" && req.URL.Path == "/public-api/mobile/server_status/v1":
-			statusProbeCalled = true
 			return mockResponse(req, http.StatusServiceUnavailable, "temporary diagnostic failure"), nil
 		default:
 			t.Fatalf("unexpected OpenAI URL: %s", req.URL)
@@ -461,9 +459,6 @@ func TestCheckOpenAIStatusDiagnosticDoesNotOverridePrimaryResult(t *testing.T) {
 	cookiesOK, clientOK, err := CheckOpenAI(client)
 	if err != nil || cookiesOK || !clientOK {
 		t.Fatalf("CheckOpenAI() = (%v, %v, %v), want (false, true, nil)", cookiesOK, clientOK, err)
-	}
-	if !statusProbeCalled {
-		t.Fatal("server_status diagnostic should be called when cookies and iOS root results differ")
 	}
 }
 

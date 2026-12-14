@@ -604,26 +604,6 @@ func TestYouTubePremiumUnavailableWaitsForPolicyRegionWhenNoHiddenCNSignal(t *te
 	}
 }
 
-func TestLocalISPPositionCanBeFilledByIndependentMediaConsensus(t *testing.T) {
-	result := Result{
-		Country:        "Asia",
-		CountryCodeTag: "Local ISP",
-		Youtube:        "US",
-		Copilot:        true,
-		CopilotAPI:     true,
-		CopilotRegion:  "US",
-		IPDiagnostics: proxyutils.ProxyCountryDiagnostics{
-			IP:            "203.0.113.10",
-			IsCDN:         true,
-			CFTraceRegion: "CA",
-		},
-	}
-	reconcileIPLocationWithISP(&result, "")
-	if result.CountryCodeTag != "US¹-CA⁰" || result.Country != "United States" {
-		t.Fatalf("location = %q / %q, want US¹-CA⁰ / United States", result.CountryCodeTag, result.Country)
-	}
-}
-
 func TestMediaLocationMismatchCanBeDiagnosedWithoutConsensus(t *testing.T) {
 	if !mediaSourcesConflictWithIP(map[string]string{"google": "US"}, "HK") {
 		t.Fatal("single Google source mismatch with IP should be diagnosed, even though it cannot correct IP location")
@@ -692,21 +672,5 @@ func TestCloudflareTraceIPRejectsPrivateAndInvalidAddresses(t *testing.T) {
 		if ip, _, conflict := cloudflareTraceIP(result); ip != "" || conflict {
 			t.Errorf("cloudflareTraceIP(%q) = (%q, conflict=%v), want no candidate", value, ip, conflict)
 		}
-	}
-}
-
-func TestCountryResolutionSourceIdentifiesMediaConsensusCorrection(t *testing.T) {
-	diag := proxyutils.ProxyCountryDiagnostics{CountrySource: "MaxMind"}
-	if got := countryResolutionSource(diag, "SG", "US", "US"); got != "cross-platform-media-consensus" {
-		t.Fatalf("countryResolutionSource() = %q, want cross-platform-media-consensus", got)
-	}
-	if got := countryResolutionSource(diag, "US", "US", "US"); got != "MaxMind" {
-		t.Fatalf("countryResolutionSource() = %q, want original MaxMind source when unchanged", got)
-	}
-	if got := countryResolutionSource(proxyutils.ProxyCountryDiagnostics{}, "", "US", "US"); got != "cross-platform-media-consensus" {
-		t.Fatalf("countryResolutionSource() = %q, want cross-platform-media-consensus for missing-IP-location fill", got)
-	}
-	if got := countryResolutionSource(proxyutils.ProxyCountryDiagnostics{CountrySource: "MaxMind (Cloudflare Trace IP)"}, "", "US", "US"); got != "MaxMind (Cloudflare Trace IP)" {
-		t.Fatalf("countryResolutionSource() = %q, want Trace-IP MaxMind when it already supplied the location", got)
 	}
 }

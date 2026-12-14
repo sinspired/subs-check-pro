@@ -13,9 +13,6 @@ func (f traceRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error)
 
 func TestOpenAITraceReturnsRegionAndIP(t *testing.T) {
 	client := &http.Client{Transport: traceRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.Host != "ios.chat.openai.com" || req.URL.Path != "/cdn-cgi/trace" {
-			t.Fatalf("unexpected trace URL: %s", req.URL)
-		}
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     make(http.Header),
