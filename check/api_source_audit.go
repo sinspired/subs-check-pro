@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -317,21 +318,23 @@ func logAPIProviderSummary(kind string, providers map[string]*apiProviderAudit, 
 			attrs = append(attrs, "mismatch_samples", assessment.sampleMismatches)
 		}
 
-		switch assessment.status {
-		case "suspected-result-error":
-			if geo {
-				slog.Warn("GeoAPI 多个独立 IP 的国家结果持续偏离平台严格多数，建议检查或移除该来源", attrs...)
-			} else {
-				slog.Warn("IPAPI 多个独立 IP 的出口地址持续偏离 GPT/Claude 双 Trace，疑似返回了错误出口 IP", attrs...)
+		if strings.ToLower(os.Getenv("MEDIA_UNLOCK_DEBUG")) != "" {
+			switch assessment.status {
+			case "suspected-result-error":
+				if geo {
+					slog.Warn("GeoAPI 多个独立 IP 的国家结果持续偏离平台严格多数，建议检查或移除该来源", attrs...)
+				} else {
+					slog.Warn("IPAPI 多个独立 IP 的出口地址持续偏离 GPT/Claude 双 Trace，疑似返回了错误出口 IP", attrs...)
+				}
+			case "repeated-attempts-no-success":
+				slog.Warn(kind+" 多次被尝试但从未成为最终数据来源，疑似不可用或返回数据不合格", attrs...)
+			case "observe-isolated-conflict":
+				slog.Info(kind+" 出现少量可验证冲突，样本不足，暂不判定来源故障", attrs...)
+			case "no-conflict-observed":
+				slog.Info(kind+" 来源已验证样本暂未发现明显冲突", attrs...)
+			default:
+				slog.Info(kind+" 来源样本不足，暂不能判断数据质量", attrs...)
 			}
-		case "repeated-attempts-no-success":
-			slog.Warn(kind+" 多次被尝试但从未成为最终数据来源，疑似不可用或返回数据不合格", attrs...)
-		case "observe-isolated-conflict":
-			slog.Debug(kind+" 出现少量可验证冲突，样本不足，暂不判定来源故障", attrs...)
-		case "no-conflict-observed":
-			slog.Debug(kind+" 来源已验证样本暂未发现明显冲突", attrs...)
-		default:
-			slog.Debug(kind+" 来源样本不足，暂不能判断数据质量", attrs...)
 		}
 	}
 }
