@@ -2,7 +2,7 @@
 package app
 
 import (
-	"bufio"
+	"bytes"
 	"crypto/subtle"
 	"fmt"
 	"html/template"
@@ -705,28 +705,18 @@ func (app *App) getLogs(c *gin.Context) {
 	lines, err := ReadLastNLines(logPath, limit)
 
 	if err != nil {
-		// 自动清理损坏日志
-		slog.Warn("日志文件损坏，自动清理", "path", logPath, "error", err)
+		slog.Error(
+			"读取日志失败",
+			"path", logPath,
+			"error", err,
+		)
 
-		// 删除损坏日志
-		_ = os.Remove(logPath)
+		c.JSON(http.StatusOK, gin.H{
+			"logs": []string{
+				"[日志读取失败] " + err.Error(),
+			},
+		})
 
-		// 自动重建空日志文件（避免前端报错）
-		_ = os.WriteFile(logPath, []byte{}, 0644)
-
-		// 有部分内容 → 提示放在最后
-		if len(lines) > 0 {
-			lines = append(lines,
-				fmt.Sprintf("[日志部分损坏，已自动清理: %v]", err),
-			)
-			c.JSON(http.StatusOK, gin.H{"logs": lines})
-			return
-		}
-
-		// 完全不可读
-		c.JSON(http.StatusOK, gin.H{"logs": []string{
-			fmt.Sprintf("[日志文件损坏，已自动清理: %v]", err),
-		}})
 		return
 	}
 
@@ -800,62 +790,63 @@ func (app *App) getSingboxVersions(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"latest": substore.LatestSingboxVersion, "extra": substore.ExtraSingboxVersion})
 }
 
-// ReadLastNLines 读取最新日志
+// ReadLastNLines 从文件尾部倒序读取最后 N 行
 func ReadLastNLines(filePath string, n int) ([]string, error) {
 	if n <= 0 {
 		n = DefaultLogLines
 	}
+
 	file, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
 
-	reader := bufio.NewReader(file)
-
-	const maxLineSize = 64 * 1024 // 64KB
-	ring := make([]string, n)
-	count := 0
-	var scanErr error
-
-	for {
-		line, err := reader.ReadString('\n')
-
-		if len(line) > maxLineSize {
-			// 超长行：跳过，不加入 ring
-			scanErr = fmt.Errorf("bufio.Scanner: token too long")
-			// 丢弃这一行剩余部分（如果没有换行）
-			for err == nil && !strings.HasSuffix(line, "\n") {
-				line, err = reader.ReadString('\n')
-			}
-			continue
-		}
-
-		if len(line) > 0 {
-			ring[count%n] = strings.TrimRight(line, "\n")
-			count++
-		}
-
-		if err != nil {
-			if err != io.EOF {
-				scanErr = err
-			}
-			break
-		}
+	stat, err := file.Stat()
+	if err != nil {
+		return nil, err
 	}
 
-	// 整理结果
-	var result []string
-	if count <= n {
-		result = ring[:count]
-	} else {
-		result = make([]string, n)
-		start := count % n
-		copy(result, ring[start:])
-		copy(result[n-start:], ring[:start])
+	size := stat.Size()
+	if size == 0 {
+		return []string{}, nil
 	}
 
-	return result, scanErr
+	const chunkSize int64 = 64 * 1024
+
+	var (
+		offset    = size
+		buffer    []byte
+		lineCount int
+	)
+
+	for offset > 0 && lineCount <= n {
+		readSize := min(offset, chunkSize)
+
+		offset -= readSize
+
+		chunk := make([]byte, readSize)
+
+		_, err := file.ReadAt(chunk, offset)
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+
+		buffer = append(chunk, buffer...)
+		lineCount += bytes.Count(chunk, []byte{'\n'})
+	}
+
+	lines := strings.Split(string(buffer), "\n")
+
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+
+	return lines, nil
 }
 
 func loadHistoricalCheckRate() {
