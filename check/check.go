@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/biter777/countries"
 	"github.com/juju/ratelimit"
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/constant"
@@ -67,35 +68,62 @@ var (
 
 // 用于精准剥离节点名称前缀与尾部生成标签的预编译正则
 var (
-	reOldPiratePrefix = regexp.MustCompile(`^(?:🏴‍☠️?_\d+_?)+`)
-	reSegSpeedTag     = regexp.MustCompile(`^[\d.]+[KMG]?B/s$`)
-	reSegMediaTag     = regexp.MustCompile(`^(?:NF|D\+|GPT[⁺]?|CP[⁻]?|GM[⁺⁻]?[ˀ]?(?:-[A-Z]{2})?|X|YT[⁻]?(?:-[A-Z]{2}[⁻]?)?|TK[⁻]?(?:-[^|]+)?|\d+%)$`)
-	reSegISPTag       = regexp.MustCompile(`^\[[^\[\]]+\]$`)
+	reOldPiratePrefix    = regexp.MustCompile(`^(?:🏴‍☠️?_\d+_?)+`)
+	reSegSpeedTag        = regexp.MustCompile(`^[\d.]+[KMG]?B/s$`)
+	reSegMediaTag        = regexp.MustCompile(`^(?:NF|D\+|GPT[⁺]?(?:-[A-Z]{2})?|CP[⁻]?|GM[⁺⁻]?(?:\?|ˀ)?(?:-[A-Z]{2})?|X|YT(?:-[A-Z]{2})?(?:[⁻ˣ])?|TK[⁻]?(?:-[^|]+)?|CL(?:ˀ)?(?:-[A-Z]{2})?|MU|SP(?:-[A-Z]{2})?)$`)
+	reSegIPRiskTag       = regexp.MustCompile(`^(?:100|[1-9]?\d)%$`)
+	reSegISPTag          = regexp.MustCompile(`^\[[^\[\]]+\]$`)
+	reCountryTagCFRegion = regexp.MustCompile(`-([A-Z]{2})⁰`)
 )
 
 const MediaCheckMaxRetries = 3
 
 // Result 存储节点检测结果
 type Result struct {
-	Proxy          map[string]any
-	Openai         bool
-	OpenaiWeb      bool
-	Copilot        bool
-	CopilotAPI     bool
-	X              bool
-	Youtube        string
-	Netflix        bool
-	Google         bool
-	Cloudflare     bool
-	Disney         bool
-	Gemini         platform.GeminiStatus
-	TikTok         string
-	IP             string
-	IPRisk         string
-	Country        string
-	CountryCodeTag string
-	ISPTag         string
-	Speed          int
+	Proxy                     map[string]any
+	Openai                    bool
+	OpenaiWeb                 bool
+	OpenaiRegion              string
+	OpenaiTraceIP             string // ChatGPT Cloudflare Trace 返回的代理出口 IP。
+	ClaudeTraceIP             string // Claude Cloudflare Trace 返回的代理出口 IP。
+	XRegion                   string // X 站点 Cloudflare Trace 地区，仅作为 CDN 地理信号。
+	Copilot                   bool
+	CopilotAPI                bool
+	CopilotRegion             string
+	X                         bool
+	Youtube                   string
+	YoutubePageRegion         string // YouTube 页面原始地区码，供最终交叉核验。
+	YoutubeCNMarked           bool   // YouTube 命中 CN 隐形标记，不能将其地区码当作真实出口位置。
+	YoutubePremiumUnsupported bool   // YouTube 页面可访问，但 Premium 未确认/不可用；政策页修正国家码时仍保留 ˣ。
+	YoutubeNeedsPolicy        bool   // Premium 不可用或地区缺失，需要匿名 Google 政策页确认真实地区。
+	GeminiNeedsPolicy         bool   // Gemini /sorry/，需要匿名 Google 政策页回退。
+	GooglePolicyRegion        string // Google 匿名政策页识别的出口地区；与 YouTube/Gemini 属同一信号组。
+	GooglePolicyNeeded        bool   // YouTube/Gemini 需要共用政策页回退。
+	Netflix                   bool
+	NetflixOriginal           bool
+	NetflixRegion             string
+	Google                    bool
+	Cloudflare                bool
+	Disney                    bool
+	DisneyUnsupported         bool
+	DisneyBanned              bool
+	DisneyRegion              string
+	Gemini                    platform.GeminiStatus
+	TikTok                    string
+	Claude                    bool
+	ClaudeRegion              string
+	ClaudeRegionUnconfirmed   bool
+	MuseStatus                string
+	MuseRegion                string
+	Spotify                   bool
+	SpotifyRegion             string
+	IP                        string
+	IPRisk                    string
+	Country                   string
+	CountryCodeTag            string
+	ISPTag                    string
+	IPDiagnostics             proxyutils.ProxyCountryDiagnostics `json:"-"`
+	Speed                     int
 }
 
 // ProxyChecker 处理代理检测的主要结构体
@@ -117,6 +145,7 @@ type ProxyChecker struct {
 	pt *ProgressTracker
 
 	knownSubTags map[string]struct{}
+	apiAudit     *apiSourceAudit // 整轮 IPAPI / GeoAPI 来源质量统计。
 
 	// 用于回收失败但还有分数的历史节点、以及本次成功的节点
 	historyChan chan map[string]any
@@ -143,8 +172,6 @@ type ProxyJob struct {
 
 	NeedCF         bool
 	IsCfAccessible bool
-
-	GoogleCountry string // policies.google.com 预取的国家码（alpha-2），供 youtube/gemini 共享
 }
 
 // Close 确保 ProxyJob 的底层资源(mihomo客户端)被正确释放一次。
@@ -251,6 +278,7 @@ func NewProxyChecker(proxyCount int) *ProxyChecker {
 		pt: NewProgressTracker(proxyCount),
 
 		knownSubTags: proxyutils.SnapshotSubTags(),
+		apiAudit:     newAPISourceAudit(),
 
 		historyChan: make(chan map[string]any, proxyCount), // 缓冲设为最大值防止阻塞
 		HistoryPool: make([]map[string]any, 0),
@@ -722,8 +750,7 @@ func (pc *ProxyChecker) distributeJobs(proxies []map[string]any, ctx context.Con
 					Client: cli,
 					Result: Result{Proxy: mapping},
 				}
-				job.NeedCF = config.GlobalConfig.DropBadCfNodes ||
-					(config.GlobalConfig.MediaCheck && needsCF(config.GlobalConfig.Platforms))
+				job.NeedCF = config.GlobalConfig.DropBadCfNodes
 
 				// 当 aliveChan 满时会阻塞
 				select {
@@ -980,6 +1007,9 @@ func (pc *ProxyChecker) runMediaStageAndCollect(db *maxminddb.Reader, ctx contex
 
 	pc.resultChan = make(chan Result, resultLength)
 
+	// 已进入媒体阶段的节点需要完成检测；停止信号只阻止尚未进入最终结果的任务。
+	mediaCtx := context.Background()
+
 	// 设置成功数量限制
 	var stopOnce sync.Once
 
@@ -1024,11 +1054,16 @@ func (pc *ProxyChecker) runMediaStageAndCollect(db *maxminddb.Reader, ctx contex
 					}
 				}
 
-				if mediaON && !checkCtxDone(ctx) {
-					mediaCheck(job, db, ctx)
+				if mediaON {
+					// ctx 可能因手动停止或达到数量限制而取消；已进入最终结果队列的节点仍须完成媒体检测。
+					// 各平台请求由 mediaClient.Timeout 控制，不会无限等待。
+					mediaCheck(job, db, mediaCtx)
 				}
 
 				pc.updateProxyName(&job.Result, job.Client, job.Speed, db, job.CfLoc, job.CfIP, ctx)
+				if pc.apiAudit != nil {
+					pc.apiAudit.Record(job.Result)
+				}
 
 				// 记录节点下载速度
 				job.Result.Speed = job.Speed
@@ -1055,6 +1090,9 @@ func (pc *ProxyChecker) runMediaStageAndCollect(db *maxminddb.Reader, ctx contex
 
 	// 最后一次刷新并返回收集结果
 	pc.pt.refresh()
+	if pc.apiAudit != nil {
+		pc.apiAudit.LogSummary()
+	}
 	ProcessResults.Store(true)
 }
 
@@ -1082,16 +1120,6 @@ func checkAlive(job *ProxyJob, ctx context.Context) (bool, time.Duration) {
 	return false, elapsed
 }
 
-// needsCF 判断所选的媒体检测平台是否需要Cloudflare访问权限。
-func needsCF(platforms []string) bool {
-	for _, p := range platforms {
-		if p == "openai" || p == "x" {
-			return true
-		}
-	}
-	return false
-}
-
 // mediaCheck 并发检测所有媒体解锁平台
 func mediaCheck(job *ProxyJob, db *maxminddb.Reader, ctx context.Context) {
 	mediaTimeout := config.GlobalConfig.MediaCheckTimeout
@@ -1106,20 +1134,6 @@ func mediaCheck(job *ProxyJob, db *maxminddb.Reader, ctx context.Context) {
 
 	plats := config.GlobalConfig.Platforms
 
-	// 若同时检测 youtube 或 gemini，提前获取 Google 国家码供两者共享，避免重复请求
-	needGoogleCountry := false
-	for _, p := range plats {
-		if p == "youtube" || p == "gemini" {
-			needGoogleCountry = true
-			break
-		}
-	}
-	if needGoogleCountry {
-		if country, err := platform.GetGoogleCountry(mediaClient); err == nil && country != "" {
-			job.GoogleCountry = country
-		}
-	}
-
 	var wg sync.WaitGroup
 	for _, plat := range plats {
 		wg.Go(func() {
@@ -1131,22 +1145,413 @@ func mediaCheck(job *ProxyJob, db *maxminddb.Reader, ctx context.Context) {
 		})
 	}
 	wg.Wait()
+	finalizeMediaRegionEvidence(job, mediaClient, ctx)
+
+}
+
+// finalizeMediaRegionEvidence 在所有用户启用的平台检测结束后，统一做一次地区交叉核验。
+// Google（YouTube/Gemini/政策页）只算一个来源组；Cloudflare（GPT/Claude/X Trace）只修正 CDN 后缀，
+// 不参与真实出口国家投票。至少两个独立服务组一致时，才修正 IP 地理库的首段国家码。
+func finalizeMediaRegionEvidence(job *ProxyJob, httpClient *http.Client, ctx context.Context) {
+	if job == nil {
+		return
+	}
+
+	// YouTube 与 Gemini 都能直接解析地区但结果冲突时，用匿名政策页作 Google 组内裁决。
+	// 不冲突时不增加请求；YouTube 未命中 CN 隐形标记但 Premium/地区需要核验，
+	// 或 Gemini 触发 /sorry/ 时，才触发同一个匿名政策页请求。命中 YT-CNˣ 本身不触发请求。
+	if googleSignalsConflict(job.Result) {
+		job.Result.GooglePolicyNeeded = true
+	}
+
+	if job.Result.GooglePolicyNeeded {
+		var country string
+		err := mediaRetry(ctx, func() error {
+			var lookupErr error
+			country, lookupErr = platform.GetGoogleCountry(httpClient)
+			return lookupErr
+		})
+		if err == nil && isValidRegionCode(country) {
+			country = strings.ToUpper(country)
+			job.Result.GooglePolicyRegion = country
+			if job.Result.GeminiNeedsPolicy {
+				job.Result.Gemini = platform.CheckGeminiByCountry(country)
+			}
+			if job.Result.YoutubeNeedsPolicy && !job.Result.YoutubeCNMarked {
+				// 政策页确认真实出口国家；如果 YouTube 已明确判定 Premium 不可用，统一保留 ˣ。
+				// 仅缺少 Premium 正向标记时不凭空增加 ˣ。
+				premiumSuffix := ""
+				if job.Result.YoutubePremiumUnsupported || strings.HasSuffix(job.Result.Youtube, "ˣ") || strings.HasSuffix(job.Result.Youtube, "⁻") {
+					premiumSuffix = "ˣ"
+				}
+				job.Result.Youtube = country + premiumSuffix
+			}
+		}
+	}
+
+	// GPT/Claude 已有任一一致的 Trace 地区时，不再请求 X；只有缺失或冲突时才尝试 x.com 的 Trace。
+	if job.Result.X && cloudflareRegion(job.Result) == "" {
+		if region, err := platform.CheckXCloudflareRegion(httpClient); err == nil && isValidRegionCode(region) {
+			job.Result.XRegion = strings.ToUpper(region)
+		}
+	}
+
+}
+
+func googleSignalsConflict(result Result) bool {
+	if result.YoutubeCNMarked {
+		return false // YouTube 的 CNˣ 是特殊标记，不拿页面 CN 码与 Gemini 直接比较。
+	}
+	youtubeRegion := strings.ToUpper(strings.TrimSpace(result.YoutubePageRegion))
+	geminiRegion := strings.ToUpper(strings.TrimSpace(result.Gemini.Region))
+	return isValidRegionCode(youtubeRegion) && isValidRegionCode(geminiRegion) && youtubeRegion != geminiRegion
+}
+
+func isValidRegionCode(region string) bool {
+	region = strings.TrimSpace(region)
+	return len(region) == 2 && region[0] >= 'A' && region[0] <= 'Z' && region[1] >= 'A' && region[1] <= 'Z'
+}
+
+// cloudflareRegion 将 GPT、Claude、X 的 Cloudflare Trace 合并成一个来源组，不重复投票。
+func cloudflareRegion(result Result) string {
+	counts := make(map[string]int, 4)
+	total := 0
+	for _, region := range []string{result.OpenaiRegion, result.ClaudeRegion, result.XRegion, result.IPDiagnostics.CFTraceRegion} {
+		region = strings.ToUpper(strings.TrimSpace(region))
+		if !isValidRegionCode(region) {
+			continue
+		}
+		counts[region]++
+		total++
+	}
+	if total == 0 {
+		return ""
+	}
+	bestRegion, bestCount := "", 0
+	for region, count := range counts {
+		if count > bestCount {
+			bestRegion, bestCount = region, count
+		} else if count == bestCount {
+			bestRegion = ""
+		}
+	}
+	if bestCount*2 <= total {
+		return ""
+	}
+	return bestRegion
+}
+
+// googleRegion 将 YouTube、Gemini 和政策页合并为一个 Google 来源组。
+func googleRegion(result Result) string {
+	if region := strings.ToUpper(strings.TrimSpace(result.GooglePolicyRegion)); isValidRegionCode(region) {
+		return region
+	}
+
+	var candidates []string
+	if !result.YoutubeCNMarked && !result.YoutubeNeedsPolicy {
+		if region := strings.ToUpper(strings.TrimSpace(result.YoutubePageRegion)); isValidRegionCode(region) {
+			candidates = append(candidates, region)
+		}
+	}
+	if region := strings.ToUpper(strings.TrimSpace(result.Gemini.Region)); isValidRegionCode(region) &&
+		(result.Gemini.Access == platform.AccessNormal || result.Gemini.Access == platform.AccessRegionOnly) {
+		// 只有 Gemini 页面直接可用，或 /sorry/ 后由匿名政策页确认支持地区，才参与 Google 位置投票。
+		// AccessBlocked / AccessSuspect / AccessUnknown 都不作为真实出口位置证据，尤其不能让 YT-CNˣ 的 Google 标记污染 IP 共识。
+		candidates = append(candidates, region)
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	first := candidates[0]
+	for _, candidate := range candidates[1:] {
+		if candidate != first {
+			return "" // 同一 Google 来源组内部出现冲突，不能重复计票。
+		}
+	}
+	return first
+}
+
+// inferIndependentPlatformRegion 只使用独立服务商提供的地区信号；同一服务商的多个页面不会重复计票。
+func inferIndependentPlatformRegion(result Result) string {
+	return inferIndependentPlatformRegionWithISP(result, "")
+}
+
+// inferIndependentPlatformRegionWithISP 将有 API Key 的 ISP 查询作为一个独立来源组。
+func independentPlatformRegionSources(result Result, ispRegion string) map[string]string {
+	sources := make(map[string]string, 8)
+	add := func(name, region string) {
+		region = strings.ToUpper(strings.TrimSpace(region))
+		if isValidRegionCode(region) {
+			sources[name] = region
+		}
+	}
+
+	add("google", googleRegion(result))
+	if result.Copilot && result.CopilotAPI {
+		add("copilot", result.CopilotRegion)
+	}
+	if result.Netflix {
+		add("netflix", result.NetflixRegion)
+	}
+	add("tiktok", result.TikTok)
+	if result.Spotify {
+		add("spotify", result.SpotifyRegion)
+	}
+	// Disney GraphQL 可以在订阅地区不支持时仍返回真实 location.countryCode。
+	add("disney", result.DisneyRegion)
+	if result.MuseStatus == "Yes" {
+		add("muse", result.MuseRegion)
+	}
+	add("isp_api", ispRegion)
+	return sources
+}
+
+func inferIndependentPlatformRegionWithISP(result Result, ispRegion string) string {
+	sources := independentPlatformRegionSources(result, ispRegion)
+	counts := make(map[string]int, len(sources))
+	for _, region := range sources {
+		counts[region]++
+	}
+	bestRegion, bestCount, secondCount := "", 0, 0
+	for region, count := range counts {
+		switch {
+		case count > bestCount:
+			secondCount = bestCount
+			bestRegion, bestCount = region, count
+		case count > secondCount:
+			secondCount = count
+		}
+	}
+	// 至少两个独立来源组同意，并且必须超过所有有效来源的一半。
+	// 仅仅领先第二名不等于严格多数，例如 4 组来源中 2:1:1 不能自动改写 IP 国家。
+	if bestCount < 2 || bestCount <= secondCount || bestCount*2 <= len(sources) {
+		return ""
+	}
+	return bestRegion
+}
+
+func hasIndependentRegionConflict(sources map[string]string) bool {
+	first := ""
+	for _, region := range sources {
+		if first == "" {
+			first = region
+			continue
+		}
+		if region != first {
+			return true
+		}
+	}
+	return false
+}
+
+// updateCountryCodeTag 更新 IP 真实国家段与 Cloudflare 地区段，同时保留现有 CF 节点类型标记。
+func updateCountryCodeTag(countryCodeTag, actualRegion, cfRegion string, badCFOverturned ...bool) string {
+	actualRegion = strings.ToUpper(strings.TrimSpace(actualRegion))
+	cfRegion = strings.ToUpper(strings.TrimSpace(cfRegion))
+	if len(countryCodeTag) < 2 || !isValidRegionCode(actualRegion) {
+		return countryCodeTag
+	}
+	oldActual := strings.ToUpper(countryCodeTag[:2])
+	tail := countryCodeTag[2:]
+
+	// 保留 GetAnalyzed 给出的节点类型：BadCFNode (⁻¹) 和 NodeWithoutCF (²)
+	// 不能因为某个被测网站使用 Cloudflare，就被改写成 CF 节点 (¹)。
+	if strings.HasPrefix(tail, "⁻¹") {
+		// GPT 与 Claude 两个独立 Cloudflare 服务都已实际可达，可推翻此前一次性 CF 连通性失败。
+		if len(badCFOverturned) > 0 && badCFOverturned[0] {
+			if isValidRegionCode(cfRegion) {
+				if cfRegion == actualRegion {
+					return actualRegion + "¹⁺"
+				}
+				return actualRegion + "¹-" + cfRegion + "⁰"
+			}
+			return actualRegion + "¹"
+		}
+		return actualRegion + "⁻¹"
+	}
+	if strings.HasPrefix(tail, "²") {
+		return actualRegion + "²"
+	}
+	if !strings.HasPrefix(tail, "¹") {
+		return actualRegion + tail
+	}
+
+	if isValidRegionCode(cfRegion) {
+		if cfRegion == actualRegion {
+			return actualRegion + "¹⁺"
+		}
+		return actualRegion + "¹-" + cfRegion + "⁰"
+	}
+	if oldActual == actualRegion {
+		return countryCodeTag
+	}
+	if match := reCountryTagCFRegion.FindStringSubmatch(tail); len(match) > 1 {
+		return actualRegion + "¹-" + match[1] + "⁰"
+	}
+	if strings.Contains(tail, "¹⁺") {
+		// 旧标记表示 CF 与旧 IP 国家相同；国家段被独立来源纠正后，旧国家转为 CF 后缀。
+		return actualRegion + "¹-" + oldActual + "⁰"
+	}
+	return actualRegion + "¹"
+}
+
+// reconcileIPLocation 对照平台地区与 IP 定位。兼容旧调用点；无 ISP API Key 时只使用媒体来源。
+func reconcileIPLocation(result *Result) {
+	reconcileIPLocationWithISP(result, "")
+}
+
+// reconcileIPLocationWithISP 在所有媒体检测结束后进行最后一次地区核验。
+// 无初始 IP 地区时，至少两个独立媒体/ISP 来源组一致即可补齐国家码；没有足够证据则保持空白。
+func reconcileIPLocationWithISP(result *Result, ispRegion string) {
+	if result == nil {
+		return
+	}
+	if ispRegion == "" {
+		ispRegion = result.IPDiagnostics.ISPRegion
+	}
+	inferredRegion := inferIndependentPlatformRegionWithISP(*result, ispRegion)
+	cfRegion := cloudflareRegion(*result)
+	openAIAndClaudeOK := (result.Openai || result.OpenaiWeb) && result.Claude
+
+	// Local ISP 不是国家码：没有足够独立来源时保留；有跨平台共识时允许补齐真实国家。
+	if strings.EqualFold(strings.TrimSpace(result.CountryCodeTag), "Local ISP") && inferredRegion == "" {
+		return
+	}
+
+	mediaSources := independentPlatformRegionSources(*result, ispRegion)
+	resolutionSource := "cross-platform-media-consensus"
+	if strings.EqualFold(mediaSources["isp_api"], inferredRegion) && isValidRegionCode(inferredRegion) {
+		resolutionSource = "cross-platform-media+isp-consensus"
+	}
+
+	if len(result.CountryCodeTag) < 2 || !isValidRegionCode(result.CountryCodeTag[:2]) {
+		if inferredRegion == "" {
+			return
+		}
+		country := countries.ByName(inferredRegion)
+		if country != countries.Unknown {
+			result.Country = country.String()
+		}
+		// IPInfo 已取得公网 IP 时，可以依据 CheckCDN 结果恢复节点类型；没有 IP 时只补国家码。
+		tag := inferredRegion
+		if result.IPDiagnostics.IP != "" {
+			if result.IPDiagnostics.IsCDN {
+				tag += "¹"
+				if isValidRegionCode(cfRegion) {
+					if cfRegion == inferredRegion {
+						tag = inferredRegion + "¹⁺"
+					} else {
+						tag = inferredRegion + "¹-" + cfRegion + "⁰"
+					}
+				}
+			} else {
+				tag += "²"
+			}
+		}
+		result.CountryCodeTag = tag
+		result.IPDiagnostics.CountryResolutionSource = resolutionSource
+		return
+	}
+
+	currentTag := result.CountryCodeTag
+	currentRegion := strings.ToUpper(result.CountryCodeTag[:2])
+	if inferredRegion != "" && (inferredRegion != currentRegion || result.Country == "") {
+		country := countries.ByName(inferredRegion)
+		if country != countries.Unknown {
+			result.Country = country.String()
+		}
+	}
+	if inferredRegion != "" {
+		result.CountryCodeTag = updateCountryCodeTag(result.CountryCodeTag, inferredRegion, cfRegion, openAIAndClaudeOK)
+		if !strings.EqualFold(currentRegion, inferredRegion) || currentTag != result.CountryCodeTag {
+			result.IPDiagnostics.CountryResolutionSource = resolutionSource
+		}
+	} else if cfRegion != "" {
+		// 只有 Cloudflare 位置证据时，只更新 CDN 后缀，不覆盖 IP 地理库的真实国家段。
+		result.CountryCodeTag = updateCountryCodeTag(result.CountryCodeTag, currentRegion, cfRegion, openAIAndClaudeOK)
+	} else if openAIAndClaudeOK && strings.HasPrefix(result.CountryCodeTag[2:], "⁻¹") {
+		// 即使没有 Trace 国家码，双平台成功也足以撤销旧的 BadCFNode 类型结论。
+		result.CountryCodeTag = updateCountryCodeTag(result.CountryCodeTag, currentRegion, "", true)
+	}
+}
+
+// countryFlagCode 优先从国家标签提取 ISO alpha-2；缺失时再从显示名称推导旗帜代码。
+func countryFlagCode(countryName, countryCodeTag string) string {
+	// 国旗使用独立 ISO alpha-2 参数，显示名称继续保留 Japan / United States 等原值。
+	if len(countryCodeTag) >= 2 {
+		code := strings.ToUpper(countryCodeTag[:2])
+		if isValidRegionCode(code) && countries.ByName(code) != countries.Unknown {
+			return code
+		}
+	}
+	country := countries.ByName(strings.TrimSpace(countryName))
+	if country != countries.Unknown {
+		return country.Alpha2()
+	}
+	return ""
+}
+
+func cloudflareTraceIP(result Result) (ip string, source string, conflict bool) {
+	// 有两个独立 Cloudflare 主机返回同一个 IP 时才确认候选；单个 trace 也可在没有冲突时作为回退。
+	// 使用固定顺序，避免 map 遍历导致诊断来源在 chatgpt/claude 之间随机变化。
+	values := []struct {
+		name string
+		ip   string
+	}{
+		{name: "chatgpt", ip: result.OpenaiTraceIP},
+		{name: "claude", ip: result.ClaudeTraceIP},
+	}
+	unique := make(map[string]struct{}, 2)
+	var sources []string
+	for _, item := range values {
+		value := strings.TrimSpace(item.ip)
+		parsed := net.ParseIP(value)
+		if parsed == nil || !parsed.IsGlobalUnicast() || parsed.IsPrivate() || parsed.IsLoopback() || parsed.IsLinkLocalUnicast() || parsed.IsUnspecified() {
+			continue
+		}
+		normalized := parsed.String()
+		unique[normalized] = struct{}{}
+		sources = append(sources, item.name)
+	}
+	if len(unique) == 0 {
+		return "", "", false
+	}
+	if len(unique) > 1 {
+		return "", strings.Join(sources, "+"), true
+	}
+	for value := range unique {
+		return value, strings.Join(sources, "+"), false
+	}
+	return "", "", false
+}
+
+func proxyName(proxy map[string]any) string {
+	if proxy == nil {
+		return ""
+	}
+	name, _ := proxy["name"].(string)
+	return name
+}
+
+// mediaRetry 只在瞬时网络故障时重试；节点级失败不再逐平台写调试日志。
+func mediaRetry(ctx context.Context, fn func() error) error {
+	return withRetry(ctx, fn)
 }
 
 // mediaCheck 根据平台类型分发到相应的检测函数。
 func checkOnePlatform(job *ProxyJob, plat string, mediaClient *http.Client, db *maxminddb.Reader, ctx context.Context) {
 	switch plat {
 	case "x":
-		if job.NeedCF && !job.IsCfAccessible {
-			break
-		}
-		job.Result.X = true
+		var ok bool
+		err := mediaRetry(ctx, func() error {
+			var e error
+			ok, e = platform.CheckX(mediaClient)
+			return e
+		})
+		job.Result.X = err == nil && ok
 	case "openai":
-		if job.NeedCF && !job.IsCfAccessible {
-			break
-		}
 		var cookiesOK, clientOK bool
-		err := withRetry(ctx, func() error {
+		err := mediaRetry(ctx, func() error {
 			var e error
 			cookiesOK, clientOK, e = platform.CheckOpenAI(mediaClient)
 			return e
@@ -1154,84 +1559,90 @@ func checkOnePlatform(job *ProxyJob, plat string, mediaClient *http.Client, db *
 		if err != nil {
 			break
 		}
-		if clientOK && cookiesOK {
-			job.Result.Openai = true
-		} else if clientOK || cookiesOK {
-			job.Result.OpenaiWeb = true
+		job.Result.Openai = cookiesOK && clientOK
+		job.Result.OpenaiWeb = cookiesOK != clientOK
+		if cookiesOK || clientOK {
+			// ChatGPT 与 Claude 一样使用 Cloudflare；只有入口已有正向证据时，
+			// 才读取自身的 /cdn-cgi/trace，并同时保留 loc 与 ip。
+			if trace, traceErr := platform.CheckOpenAITrace(mediaClient); traceErr == nil {
+				job.Result.OpenaiRegion = trace.Region
+				job.Result.OpenaiTraceIP = trace.IP
+			}
 		}
 	case "copilot":
-		if job.NeedCF && !job.IsCfAccessible {
-			break
-		}
-		var homeOK, apiOK bool
-		err := withRetry(ctx, func() error {
+		var result platform.CopilotResult
+		err := mediaRetry(ctx, func() error {
 			var e error
-			homeOK, apiOK, e = platform.CheckCopilot(mediaClient)
+			result, e = platform.CheckCopilotDetailed(mediaClient)
 			return e
 		})
-		if err != nil {
-			break
+		if err == nil {
+			job.Result.Copilot = result.HomeOK
+			job.Result.CopilotAPI = result.APIOK
+			job.Result.CopilotRegion = result.Region
 		}
-		job.Result.Copilot, job.Result.CopilotAPI = homeOK, apiOK
 	case "netflix":
-		var ok bool
-		withRetry(ctx, func() error { //nolint:errcheck
+		var result *platform.NetflixResult
+		err := mediaRetry(ctx, func() error {
 			var e error
-			ok, e = platform.CheckNetflix(mediaClient)
+			result, e = platform.CheckNetflixDetailed(mediaClient)
 			return e
 		})
-		if ok {
-			job.Result.Netflix = true
+		if err == nil && result != nil {
+			job.Result.Netflix = result.RegionalCatalog
+			job.Result.NetflixOriginal = result.OriginalAvailable
+			job.Result.NetflixRegion = result.Region
 		}
 	case "disney":
-		var ok bool
-		withRetry(ctx, func() error { //nolint:errcheck
+		var result *platform.DisneyResult
+		err := mediaRetry(ctx, func() error {
 			var e error
-			ok, e = platform.CheckDisney(mediaClient)
+			result, e = platform.CheckDisneyDetailed(mediaClient)
 			return e
 		})
-		if ok {
-			job.Result.Disney = true
+		if err == nil && result != nil {
+			job.Result.Disney = result.Unlocked
+			job.Result.DisneyUnsupported = result.Unsupported
+			job.Result.DisneyBanned = result.Banned
+			job.Result.DisneyRegion = result.Region
 		}
 	case "youtube":
-		var ytRaw string
-		withRetry(ctx, func() error { //nolint:errcheck
+		var result platform.YouTubeResult
+		err := mediaRetry(ctx, func() error {
 			var e error
-			ytRaw, e = platform.CheckYoutube(mediaClient)
+			result, e = platform.CheckYoutubeDetailed(mediaClient)
 			return e
 		})
-
-		// 分离地区码和 Premium 标记
-		// ytRaw 可能是: "US" / "US⁻" / "⁻" / "CN" / ""
-		ytRegion := strings.TrimSuffix(ytRaw, "⁻")
-		ytNoPremium := strings.HasSuffix(ytRaw, "⁻")
-
-		// 地区兜底：无论是否单独检测，逻辑统一
-		switch {
-		case ytRegion == "CN":
-			// CN 封锁，不设置结果
-		case ytRegion != "" && job.GoogleCountry != "" && ytRegion != job.GoogleCountry:
-			// 两者均有值但不一致，以 YouTube 自身检测为准
-			slog.Debug("YouTube地区与Google策略页不一致，以Google策略页为准",
-				"youtube", ytRegion, "google_policy", job.GoogleCountry)
-			job.Result.Youtube = job.GoogleCountry
-		case ytRegion != "":
-			job.Result.Youtube = ytRegion
-		case job.GoogleCountry != "" && ytRaw != "CN":
-			// YouTube 检测失败，降级使用 GoogleCountry
-			slog.Debug("YouTube检测失败，降级使用GoogleCountry", "country", job.GoogleCountry)
-			job.Result.Youtube = job.GoogleCountry
+		if err == nil {
+			job.Result.YoutubePageRegion = result.Region
+			job.Result.YoutubeCNMarked = result.CNMarked
+			job.Result.YoutubePremiumUnsupported = result.Unsupported && !result.CNMarked
+			job.Result.YoutubeNeedsPolicy = result.NeedPolicyLookup
+			switch {
+			case result.CNMarked:
+				job.Result.Youtube = "CNˣ"
+				// 命中 YouTube 专属 CN 信号后直接保留 YT-CNˣ；不为 YouTube 单独查询政策页。
+				// 如果 Gemini 同时触发 /sorry/，Gemini 分支仍会请求一次共享政策页。
+			case result.NeedPolicyLookup && result.Unsupported:
+				// 页面可访问、Premium 明确不可用，但未命中 CN 快速信号：先只保留 ˣ，
+				// 地区等待匿名 Google 政策页确认，避免把页面可能被伪装的国家码写入标签。
+				job.Result.Youtube = "ˣ"
+				job.Result.GooglePolicyNeeded = true
+			case result.Region == "CN":
+				job.Result.Youtube = "CN"
+				job.Result.GooglePolicyNeeded = result.NeedPolicyLookup
+			case result.Premium && len(result.Region) == 2:
+				job.Result.Youtube = result.Region
+			case result.Unsupported && len(result.Region) == 2:
+				job.Result.Youtube = result.Region + "ˣ"
+			}
+			if result.NeedPolicyLookup && !result.CNMarked {
+				job.Result.GooglePolicyNeeded = true
+			}
 		}
-
-		// Premium 标记附加在最终地区码上
-		if job.Result.Youtube != "" && ytNoPremium {
-			job.Result.Youtube += "⁻"
-		}
-
 	case "gemini":
-		// 主路径：含特征码，可识别 Normal/Blocked/Suspect 三种状态
 		var status platform.GeminiStatus
-		err := withRetry(ctx, func() error {
+		err := mediaRetry(ctx, func() error {
 			var e error
 			status, e = platform.CheckGemini(mediaClient)
 			return e
@@ -1239,37 +1650,63 @@ func checkOnePlatform(job *ProxyJob, plat string, mediaClient *http.Client, db *
 
 		switch {
 		case err == nil && status.Region != "":
-			// 完全成功
 			job.Result.Gemini = status
 		case errors.Is(err, platform.ErrGeminiBotDetected):
-			// bot 拦截：不代表地区封锁，降级判断
-			// 只能区分 Normal/Blocked，无法识别 Suspect
-			if job.GoogleCountry != "" {
-				job.Result.Gemini = platform.CheckGeminiByCountry(job.GoogleCountry)
-				slog.Debug("Gemini被bot检测拦截，降级判断", "country", job.GoogleCountry)
-			}
-		case err != nil:
-			// 真正的网络错误，不可达，不设置结果
-			slog.Debug("Gemini不可达", "error", err)
-		default:
-			// err==nil 但 Region 为空：页面结构变化，无法解析
-			slog.Debug("Gemini响应正常但未解析到地区")
+			// 与 YouTube Premium 异常共用一次匿名 Google 政策页请求，避免同一节点重复探测。
+			job.Result.GeminiNeedsPolicy = true
+			job.Result.GooglePolicyNeeded = true
 		}
 	case "tiktok":
 		var region string
-		withRetry(ctx, func() error { //nolint:errcheck
+		_ = mediaRetry(ctx, func() error {
 			var e error
 			region, e = platform.CheckTikTok(mediaClient)
 			return e
 		})
-		if region != "" {
-			job.Result.TikTok = region
+		job.Result.TikTok = region
+	case "claude":
+		var supported bool
+		var trace platform.CloudflareTraceInfo
+		err := mediaRetry(ctx, func() error {
+			var e error
+			supported, trace, e = platform.CheckClaudeTrace(mediaClient)
+			return e
+		})
+		if err == nil {
+			job.Result.Claude = supported
+			job.Result.ClaudeRegion = trace.Region
+			job.Result.ClaudeRegionUnconfirmed = trace.RegionUnconfirmed
+			job.Result.ClaudeTraceIP = trace.IP
+		}
+	case "muse":
+		var status, region string
+		err := mediaRetry(ctx, func() error {
+			var e error
+			status, region, e = platform.CheckMuseAI(mediaClient)
+			return e
+		})
+		if err == nil {
+			job.Result.MuseStatus = status
+			job.Result.MuseRegion = region
+		}
+	case "spotify":
+		var ok bool
+		var region string
+		err := mediaRetry(ctx, func() error {
+			var e error
+			ok, region, e = platform.CheckSpotify(mediaClient)
+			return e
+		})
+		if err == nil && ok {
+			job.Result.Spotify = true
+			job.Result.SpotifyRegion = region
 		}
 	case "iprisk":
 		// 如果已有 IP，就直接用，不再调用 GetProxyCountry
 		if job.Result.IP == "" {
-			country, ip, countryCodeTag, ispTag, _ := proxyutils.GetProxyCountry(mediaClient, db, ctx, job.CfLoc, job.CfIP)
-			if ip == "" {
+			country, ip, countryCodeTag, ispTag, diag, _ := proxyutils.GetProxyCountryDetailed(mediaClient, db, ctx, job.CfLoc, job.CfIP)
+			job.Result.IPDiagnostics = diag
+			if ip == "" && country == "" {
 				break
 			}
 			job.Result.IP = ip
@@ -1278,18 +1715,18 @@ func checkOnePlatform(job *ProxyJob, plat string, mediaClient *http.Client, db *
 			job.Result.ISPTag = ispTag
 		}
 		var risk string
-		err := withRetry(ctx, func() error {
+		err := mediaRetry(ctx, func() error {
 			var e error
-			risk, e = platform.CheckIPRisk(mediaClient, job.Result.IP)
+			risk, e = platform.CheckIPRisk(mediaClient, job.Result.IP, config.GlobalConfig.IPRiskAPIKeyIPQualityScore, config.GlobalConfig.IPRiskAPIKeyAbuseIPDB)
 			return e
 		})
 		if err == nil {
 			job.Result.IPRisk = risk
 		} else {
-			// 失败的可能性高，所以放上日志
 			slog.Debug("查询IP风险失败", "error", err)
 		}
 	}
+
 }
 
 // splitTagSegments 按 '|' 分段，但保持闭合的 [...]（例如 [广播|机房]）不被拆开
@@ -1322,6 +1759,7 @@ func stripTrailingGeneratedTags(name string, currentSubTag string, knownTags map
 			(currentSubTag != "" && seg == currentSubTag) ||
 			reSegSpeedTag.MatchString(seg) ||
 			reSegMediaTag.MatchString(seg) ||
+			reSegIPRiskTag.MatchString(seg) ||
 			reSegISPTag.MatchString(seg)
 		if !isGenerated && knownTags != nil {
 			_, isGenerated = knownTags[seg]
@@ -1334,31 +1772,114 @@ func stripTrailingGeneratedTags(name string, currentSubTag string, knownTags map
 	return strings.TrimSpace(strings.Join(parts, "|"))
 }
 
+// claudeMediaTag 生成 Claude 标签；非封锁但未列入官方支持清单的地区使用 ˀ 推定角标。
+func claudeMediaTag(res Result) string {
+	if !res.Claude {
+		return ""
+	}
+	tag := "CL"
+	if res.ClaudeRegionUnconfirmed {
+		tag += "ˀ"
+	}
+	if res.ClaudeRegion != "" && !sameNodeRegion(res.CountryCodeTag, res.ClaudeRegion) {
+		tag += "-" + strings.ToUpper(res.ClaudeRegion)
+	}
+	return tag
+}
+
+// sameNodeRegion 比较平台地区与 CountryCodeTag 中的节点实际地区码。
+// CountryCodeTag 可能包含 HK¹⁺、HK¹-US⁰ 等标记，实际地区码始终位于前两位。
+func sameNodeRegion(countryCodeTag, region string) bool {
+	return len(countryCodeTag) >= 2 && strings.EqualFold(countryCodeTag[:2], region)
+}
+
+// hasConfiguredISPAPIKey 判断 ISP API Key 是否足以触发最后一次 IP 定位补齐。
+func hasConfiguredISPAPIKey() bool {
+	c := config.GlobalConfig
+	return c.ISPCheck && (strings.TrimSpace(c.ISPCheckAPIKeyIPAPI) != "" ||
+		strings.TrimSpace(c.ISPCheckAPIKeyProxyCheck) != "" ||
+		strings.TrimSpace(c.ISPCheckAPIKeyIPLocate) != "" ||
+		strings.TrimSpace(c.ISPCheckAPIKeyIPData) != "")
+}
+
 // updateProxyName 更新代理名称
 func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, speed int, db *maxminddb.Reader, cfLoc string, cfIP string, jctx context.Context) {
 	originName, _ := res.Proxy["name"].(string)
 	subTag, _ := res.Proxy["sub_tag"].(string)
 
+	// 媒体检测完成后，如果此前没有 IP 定位结果，且媒体独立来源已形成共识或配置了 ISP API Key，
+	// 最后补做一次 IP/ISP 查询。避免仅有单一媒体信号时为每个节点增加 GeoIP 请求。
+	mediaConsensus := inferIndependentPlatformRegionWithISP(*res, "")
+	if (res.Country == "" || res.CountryCodeTag == "") && !res.IPDiagnostics.Attempted &&
+		(mediaConsensus != "" || hasConfiguredISPAPIKey()) {
+		locTimeout := config.GlobalConfig.MediaCheckTimeout
+		if locTimeout <= 0 {
+			locTimeout = 10
+		}
+		lookupClient := &http.Client{Transport: httpClient.Transport, Timeout: time.Duration(locTimeout) * time.Second}
+		country, ip, countryCodeTag, ispTag, diag, _ := proxyutils.GetProxyCountryDetailed(lookupClient, db, jctx, cfLoc, cfIP)
+		res.Country, res.IP, res.CountryCodeTag, res.ISPTag, res.IPDiagnostics = country, ip, countryCodeTag, ispTag, diag
+	}
+
+	// 如果 IP/Geo API 没能拿到公网 IP，优先复用 GPT/Claude 已经成功请求的 Cloudflare Trace IP。
+	// 两个 Trace 返回不同 IP 时不猜测，保留未知状态供诊断。
+	if res.IP == "" {
+		if traceIP, traceSource, traceIPConflict := cloudflareTraceIP(*res); !traceIPConflict && traceIP != "" {
+			// Trace 的 ip= 是 Cloudflare 实际看到的客户端公网 IP；即使 GeoIP 查询失败，也先保留这个已验证 IP。
+			res.IP = traceIP
+			res.IPDiagnostics.Attempted = true
+			res.IPDiagnostics.Method = "cloudflare-trace-ip-only"
+			res.IPDiagnostics.IP = traceIP
+			res.IPDiagnostics.CFTraceIP = traceIP
+			// Trace IP 是位置回退证据，不属于 IPAPI；真实来源由 trace_ip_source 与 fallback 字段记录。
+			traceRegion := cloudflareRegion(*res)
+			traceClient := &http.Client{Transport: httpClient.Transport, Timeout: 5 * time.Second}
+			country, ip, tag, ispTag, traceDiag, traceErr := proxyutils.GetProxyCountryFromTraceIP(traceClient, db, traceIP, traceRegion, traceSource)
+			mergeProxyCountryDiagnostics(&res.IPDiagnostics, traceDiag)
+			if ip != "" {
+				res.IP = ip
+				res.IPDiagnostics.IP = ip
+			}
+			if traceErr == nil && country != "" {
+				res.Country = country
+				res.CountryCodeTag = tag
+			}
+			if ispTag != "" {
+				res.ISPTag = ispTag
+			}
+		} else if traceIPConflict {
+			logTraceIPConflictSkipped(res)
+		}
+	}
+
 	// 以节点IP查询位置重命名（如果开启）
 	if config.GlobalConfig.RenameNode {
 		if res.Country == "" {
-			// 使用 MediaCheckTimeout 替换默认的短超时
-			locTimeout := config.GlobalConfig.MediaCheckTimeout
-			if locTimeout <= 0 {
-				locTimeout = 10
-			}
-			renameClient := &http.Client{
-				Transport: httpClient.Transport,
-				Timeout:   time.Duration(locTimeout) * time.Second,
-			}
+			// 如果 IP Risk 阶段没有查询过位置（或用户只启用了重命名），在全部媒体结果就绪后查询一次。
+			if !res.IPDiagnostics.Attempted {
+				locTimeout := config.GlobalConfig.MediaCheckTimeout
+				if locTimeout <= 0 {
+					locTimeout = 10
+				}
+				renameClient := &http.Client{
+					Transport: httpClient.Transport,
+					Timeout:   time.Duration(locTimeout) * time.Second,
+				}
 
-			country, _, countryCodeTag, ispTag, _ := proxyutils.GetProxyCountry(renameClient, db, jctx, cfLoc, cfIP)
-			res.Country = country
-			res.CountryCodeTag = countryCodeTag
-			res.ISPTag = ispTag
+				country, ip, countryCodeTag, ispTag, diag, _ := proxyutils.GetProxyCountryDetailed(renameClient, db, jctx, cfLoc, cfIP)
+				res.Country = country
+				res.IP = ip
+				res.CountryCodeTag = countryCodeTag
+				res.ISPTag = ispTag
+				res.IPDiagnostics = diag
+			}
 		}
+		beforeTag := res.CountryCodeTag
+		reconcileIPLocationWithISP(res, res.IPDiagnostics.ISPRegion)
+		logIPLocationDiscrepancy(res, beforeTag)
 		if res.Country != "" {
-			res.Proxy["name"] = config.GlobalConfig.NodePrefix + proxyutils.Rename(res.Country, res.CountryCodeTag)
+			flagCode := countryFlagCode(res.Country, res.CountryCodeTag)
+			res.Proxy["name"] = config.GlobalConfig.NodePrefix + proxyutils.RenameWithFlagCode(res.Country, flagCode, res.CountryCodeTag)
 		} else {
 			// 先清干净尾部旧标签，再剥掉可能多次残留的 NodePrefix 和 🏴‍☠_N 前缀
 			cleaned := stripTrailingGeneratedTags(originName, subTag, pc.knownSubTags)
@@ -1375,13 +1896,18 @@ func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, sp
 			}
 			cleaned = strings.TrimSpace(cleaned)
 
-			newPrefix := config.GlobalConfig.NodePrefix + proxyutils.Rename(res.Country, res.CountryCodeTag)
+			flagCode := countryFlagCode(res.Country, res.CountryCodeTag)
+			newPrefix := config.GlobalConfig.NodePrefix + proxyutils.RenameWithFlagCode(res.Country, flagCode, res.CountryCodeTag)
 			if cleaned != "" {
 				res.Proxy["name"] = newPrefix + "_" + cleaned
 			} else {
 				res.Proxy["name"] = newPrefix
 			}
 		}
+	} else {
+		beforeTag := res.CountryCodeTag
+		reconcileIPLocationWithISP(res, res.IPDiagnostics.ISPRegion)
+		logIPLocationDiscrepancy(res, beforeTag)
 	}
 
 	name, _ := res.Proxy["name"].(string)
@@ -1409,10 +1935,17 @@ func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, sp
 	for _, plat := range config.GlobalConfig.Platforms {
 		switch plat {
 		case "openai":
+			tag := ""
 			if res.Openai {
-				tags = append(tags, "GPT⁺")
+				tag = "GPT⁺"
 			} else if res.OpenaiWeb {
-				tags = append(tags, "GPT")
+				tag = "GPT"
+			}
+			if tag != "" {
+				if res.OpenaiRegion != "" && !sameNodeRegion(res.CountryCodeTag, res.OpenaiRegion) {
+					tag += "-" + res.OpenaiRegion
+				}
+				tags = append(tags, tag)
 			}
 		case "copilot":
 			if res.Copilot && res.CopilotAPI {
@@ -1421,7 +1954,7 @@ func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, sp
 				tags = append(tags, "CP⁻")
 			}
 		case "x":
-			if res.X && !strings.Contains(name, "⁻¹") && !strings.Contains(name, "🏴‍☠") {
+			if res.X {
 				tags = append(tags, "X")
 			}
 		case "netflix":
@@ -1432,18 +1965,38 @@ func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, sp
 			if res.Disney {
 				tags = append(tags, "D+")
 			}
+		case "claude":
+			if tag := claudeMediaTag(*res); tag != "" {
+				tags = append(tags, tag)
+			}
+		case "muse":
+			if res.MuseStatus == "Yes" {
+				tags = append(tags, "MU")
+			}
+		case "spotify":
+			if res.Spotify {
+				tag := "SP"
+				if res.SpotifyRegion != "" && !sameNodeRegion(res.CountryCodeTag, res.SpotifyRegion) {
+					tag += "-" + res.SpotifyRegion
+				}
+				tags = append(tags, tag)
+			}
 		case "youtube":
 			yt := res.Youtube
 			if yt != "" {
-				region := strings.TrimSuffix(yt, "⁻")
-				noPremium := strings.HasSuffix(yt, "⁻")
+				cnMarked := strings.HasSuffix(yt, "ˣ")
+				// 兼容清理旧节点名中的 ⁻，新标签统一使用 ˣ 表示 Premium 不可用。
+				noPremium := strings.HasSuffix(yt, "ˣ") || strings.HasSuffix(yt, "⁻")
+				region := strings.TrimSuffix(strings.TrimSuffix(yt, "⁻"), "ˣ")
 
 				tag := "YT"
-				if region != "" && region != res.Country {
+				if region == "CN" {
+					tag = "YT-CN"
+				} else if region != "" && !sameNodeRegion(res.CountryCodeTag, region) {
 					tag += "-" + region
 				}
-				if noPremium {
-					tag += "⁻"
+				if cnMarked || noPremium {
+					tag += "ˣ"
 				}
 				tags = append(tags, tag)
 			}
@@ -1455,14 +2008,15 @@ func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, sp
 			switch g.Access {
 			case platform.AccessBlocked:
 				// 明确封锁，不生成标签
-			case platform.AccessSuspect:
-				tags = append(tags, "GMˀ")
-			case platform.AccessNormal:
+			case platform.AccessNormal, platform.AccessRegionOnly:
 				tag := "GM"
 				if g.IsEU {
 					tag = "GM⁻"
 				}
-				if g.Region != res.Country {
+				if g.Access == platform.AccessRegionOnly {
+					tag += "ˀ"
+				}
+				if !sameNodeRegion(res.CountryCodeTag, g.Region) {
 					tag = tag + "-" + g.Region
 				}
 				tags = append(tags, tag)
@@ -1473,8 +2027,7 @@ func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, sp
 			}
 		case "tiktok":
 			if res.TikTok != "" {
-				// 只有TikTok地区和节点位置不一致时才添加TikTok地区
-				if res.Country != res.TikTok {
+				if !sameNodeRegion(res.CountryCodeTag, res.TikTok) {
 					tags = append(tags, "TK-"+res.TikTok)
 				} else {
 					tags = append(tags, "TK")
@@ -1741,13 +2294,23 @@ func isRetryable(err error) bool {
 		return true
 	}
 
+	var httpErr *platform.RetryableHTTPError
+	if errors.As(err, &httpErr) {
+		return true
+	}
+
 	// 网络错误
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
 	}
 
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	// Mihomo 的部分代理层错误以普通字符串返回，不会暴露为 net.Error。
+	// 将其明确的 429 视为临时限流，允许有限重试；403 仍不按地区拒绝处理。
+	if strings.Contains(strings.ToLower(err.Error()), "err code: 429") {
 		return true
 	}
 
@@ -1810,7 +2373,7 @@ func (job *ProxyJob) checkJobLocation(db *maxminddb.Reader, ctx context.Context)
 		Timeout:   time.Duration(locTimeout) * time.Second,
 	}
 
-	country, ip, countryCodeTag, ispTag, err := proxyutils.GetProxyCountry(locClient, db, ctx, job.CfLoc, job.CfIP)
+	country, ip, countryCodeTag, ispTag, diag, err := proxyutils.GetProxyCountryDetailed(locClient, db, ctx, job.CfLoc, job.CfIP)
 	if err != nil || country == "" {
 		return false
 	}
@@ -1823,6 +2386,7 @@ func (job *ProxyJob) checkJobLocation(db *maxminddb.Reader, ctx context.Context)
 	job.Result.Country = country
 	job.Result.ISPTag = ispTag
 	job.Result.CountryCodeTag = countryCodeTag
+	job.Result.IPDiagnostics = diag
 	return true
 }
 
@@ -1893,7 +2457,7 @@ func (pc *ProxyChecker) scoreAndRecycle(proxy map[string]any, state string, spee
 			score += 1
 		}
 		// 流媒体与AI高质量奖励附加
-		if result != nil && (result.Openai || result.OpenaiWeb || result.Netflix || result.Disney || result.Gemini.Region != "") {
+		if result != nil && (result.Openai || result.OpenaiWeb || result.Netflix || result.Disney || result.Gemini.Access == platform.AccessNormal) {
 			score += 1
 		}
 	case "untested":

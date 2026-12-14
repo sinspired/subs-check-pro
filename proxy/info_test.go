@@ -1,109 +1,65 @@
 package proxies
 
 import (
-	"context"
-	"fmt"
-	"net/http"
+	"strings"
 	"testing"
-	"time"
 
-	"github.com/sinspired/checkip/pkg/ipinfo"
-	"github.com/sinspired/subs-check-pro/v3/assets"
+	"github.com/sinspired/subs-check-pro/v3/config"
 )
 
-func TestGetAnalyzed(t *testing.T) {
-	// 使用 subs-check-pro 自己的 assets 包
-	db, err := assets.OpenMaxMindDB("")
-	if err != nil {
-		t.Errorf("打开 MaxMind 数据库失败: %v", err)
-		// 数据库打开失败时，设置为 nil，后续代码会处理这种情况
-		db = nil
+func TestShouldResolveLocalISPOnlyWhenAPIKeyIsConfigured(t *testing.T) {
+	oldCheck := config.GlobalConfig.ISPCheck
+	oldIPAPI := config.GlobalConfig.ISPCheckAPIKeyIPAPI
+	oldProxyCheck := config.GlobalConfig.ISPCheckAPIKeyProxyCheck
+	oldIPLocate := config.GlobalConfig.ISPCheckAPIKeyIPLocate
+	oldIPData := config.GlobalConfig.ISPCheckAPIKeyIPData
+	t.Cleanup(func() {
+		config.GlobalConfig.ISPCheck = oldCheck
+		config.GlobalConfig.ISPCheckAPIKeyIPAPI = oldIPAPI
+		config.GlobalConfig.ISPCheckAPIKeyProxyCheck = oldProxyCheck
+		config.GlobalConfig.ISPCheckAPIKeyIPLocate = oldIPLocate
+		config.GlobalConfig.ISPCheckAPIKeyIPData = oldIPData
+	})
+
+	config.GlobalConfig.ISPCheck = true
+	config.GlobalConfig.ISPCheckAPIKeyIPAPI = ""
+	config.GlobalConfig.ISPCheckAPIKeyProxyCheck = ""
+	config.GlobalConfig.ISPCheckAPIKeyIPLocate = ""
+	config.GlobalConfig.ISPCheckAPIKeyIPData = ""
+	if shouldResolveLocalISP("Local ISP") {
+		t.Fatal("Local ISP should not trigger an ISP API call without an API key")
 	}
 
-	// 确保数据库在函数结束时关闭
-	if db != nil {
-		defer func() {
-			if err := db.Close(); err != nil {
-				t.Errorf("关闭 MaxMind 数据库失败: %v", err)
-			}
-		}()
+	config.GlobalConfig.ISPCheckAPIKeyIPLocate = "test-key"
+	if !shouldResolveLocalISP("Local ISP") {
+		t.Fatal("Local ISP should be resolved by the configured ISP API key")
 	}
-	// os.Setenv("SUBS-CHECK-PRO-CALL", "true")
-	// defer os.Unsetenv("SUBS-CHECK-PRO-CALL")
-	cli, err := ipinfo.New(
-		ipinfo.WithHTTPClient(&http.Client{}),
-		ipinfo.WithDBReader(db),
-		ipinfo.WithIPAPIs(
-		// "https://ip.122911.xyz/api/ipinfo",
-		// "https://check.torproject.org/api/ip",
-		// "https://qifu-api.baidubce.com/ip/local/geo/v1/district",
-		// "https://r.inews.qq.com/api/ip2city",
-		// "https://g3.letv.com/r?format=1",
-		// "https://cdid.c-ctrip.com/model-poc2/h",
-		// "https://whois.pconline.com.cn/ipJson.jsp",
-		// "https://api.live.bilibili.com/xlive/web-room/v1/index/getIpInfo",
-		// "https://6.ipw.cn/",                  // IPv4使用了 CFCDN, IPv6 位置准确
-		// "https://api6.ipify.org?format=json", // IPv4使用了 CFCDN, IPv6 位置准确
-		),
-		ipinfo.WithGeoAPIs(
-		// "https://ip.122911.xyz/api/ipinfo",
-		// "https://ident.me/json",
-		// "https://tnedi.me/json",
-		// "https://api.seeip.org/geoip",
-		),
-	)
-	if err != nil {
-		t.Errorf("%s", fmt.Sprintf("创建 ipinfo 客户端失败: %s", err))
+	if shouldResolveLocalISP("US¹") {
+		t.Fatal("a resolved country tag must not trigger the Local ISP fallback")
 	}
-	defer cli.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	loc, _, countryCodeTag, ispTag, _ := cli.GetAnalyzed(ctx, "", "")
-	if loc != "" && countryCodeTag != "" {
-		t.Logf("GetAnalyzed 获取节点位置成功: %s %s %s", loc, countryCodeTag, ispTag)
-	} else {
-		t.Error("未获取到数据，说明api不可用，或者查询逻辑未涵盖")
+
+	config.GlobalConfig.ISPCheck = false
+	if shouldResolveLocalISP("Local ISP") {
+		t.Fatal("disabled ISP checks must not trigger the fallback")
 	}
 }
 
-func TestLookupGeoIPDataWithMMDB(t *testing.T) {
-	// 使用 subs-check-pro 自己的 assets 包
-	db, err := assets.OpenMaxMindDB("")
-	if err != nil {
-		t.Errorf("打开 MaxMind 数据库失败: %v", err)
-		// 数据库打开失败时，设置为 nil，后续代码会处理这种情况
-		db = nil
+func TestGetProxyCountryFromTraceIPRejectsPrivateOrInvalidIP(t *testing.T) {
+	for _, ip := range []string{"not-an-ip", "10.0.0.1", "192.168.1.1", "127.0.0.1", "fe80::1"} {
+		_, _, _, _, _, err := GetProxyCountryFromTraceIP(nil, nil, ip, "US", "chatgpt")
+		if err == nil {
+			t.Errorf("GetProxyCountryFromTraceIP(%q) error = nil, want invalid/private IP rejection", ip)
+		}
 	}
+}
 
-	// 确保数据库在函数结束时关闭
-	if db != nil {
-		defer func() {
-			if err := db.Close(); err != nil {
-				t.Errorf("关闭 MaxMind 数据库失败: %v", err)
-			}
-		}()
-	}
-
-	cli, err := ipinfo.New(
-		ipinfo.WithHTTPClient(&http.Client{}),
-		ipinfo.WithDBReader(db),
-	)
-	if err != nil {
-		t.Errorf("%s", fmt.Sprintf("创建 ipinfo 客户端失败: %s", err))
-	}
-	defer cli.Close()
-
-	ip := "2a09:bac5:3988:263c::3cf:59"
-
-	ipData := ipinfo.CreateIPDataFromIP(ip)
-
-	_, err = cli.LookupGeoIPDataWithMMDB(ipData)
-	if err != nil {
-		t.Errorf("获取 MaxMind 数据失败: %v", err)
-	} else {
-		t.Logf("IP: %s, Country Code: %s, City: %s", ip, ipData.CountryCode, ipData.CountryName)
-		if ipData.CountryCode == "" {
-			t.Error("未能获取有效国家代码")
+func TestIPAPIPoolExcludesDisqualifiedEndpoints(t *testing.T) {
+	for _, endpoint := range ipAPIs {
+		if strings.Contains(endpoint, "r.inews.qq.com") {
+			t.Fatalf("r.inews.qq.com should be removed after repeated dual-Trace IP mismatches")
+		}
+		if strings.Contains(endpoint, "qifu-api.baidubce.com") {
+			t.Fatalf("qifu-api.baidubce.com should be removed after repeated attempts with zero selections")
 		}
 	}
 }

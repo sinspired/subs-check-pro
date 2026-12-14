@@ -173,6 +173,12 @@ type Config struct {
 	// 免费额度：每天 1500 次（或每月 45000 次）
 	ISPCheckAPIKeyIPData string `yaml:"isp-check-api-key-ipdata"`
 
+	// IPRiskAPIKeyIPQualityScore IPQualityScore IP 风险检测 API Key。
+	IPRiskAPIKeyIPQualityScore string `yaml:"ip-risk-api-key-ipqualityscore"`
+
+	// IPRiskAPIKeyAbuseIPDB AbuseIPDB IP 风险检测 API Key。
+	IPRiskAPIKeyAbuseIPDB string `yaml:"ip-risk-api-key-abuseipdb"`
+
 	MediaCheck            bool     `yaml:"media-check"`
 	Platforms             []string `yaml:"platforms"`
 	MaxMindDBUpdateNotify bool     `yaml:"maxmind-db-update-notify"`

@@ -2,24 +2,24 @@ package platform
 
 import (
 	"context"
-	"log/slog"
 	"net/http"
 )
 
 func CheckGoogle(httpClient *http.Client, ctx context.Context) (bool, error) {
-	if success, err := checkGoogleEndpoint(httpClient, ctx, "https://gstatic.com/generate_204", 204); err == nil && success {
-		return checkGoogleEndpoint(httpClient, ctx, "https://www.google.com/generate_204", 204)
+	success, err := checkGoogleEndpoint(httpClient, ctx, "https://gstatic.com/generate_204", http.StatusNoContent)
+	if err != nil || !success {
+		return false, err
 	}
-	return false, nil
+	return checkGoogleEndpoint(httpClient, ctx, "https://www.google.com/generate_204", http.StatusNoContent)
 }
 
 func CheckGstatic(httpClient *http.Client, ctx context.Context) (bool, error) {
-	return checkGoogleEndpoint(httpClient, ctx, "https://gstatic.com/generate_204", 204)
+	return checkGoogleEndpoint(httpClient, ctx, "https://gstatic.com/generate_204", http.StatusNoContent)
 }
 
 // checkGoogleEndpoint 使用 HEAD 方法检查 URL 的状态码。
-func checkGoogleEndpoint(httpClient *http.Client, ctx context.Context, url string, statusCode int) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, "HEAD", url, nil)
+func checkGoogleEndpoint(httpClient *http.Client, ctx context.Context, endpoint string, statusCode int) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
 	if err != nil {
 		return false, err
 	}
@@ -28,12 +28,8 @@ func checkGoogleEndpoint(httpClient *http.Client, ctx context.Context, url strin
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.5")
 
-	// 释放连接池和内存
-	req.Close = true
-
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		slog.Debug(err.Error())
 		return false, err
 	}
 	defer resp.Body.Close()

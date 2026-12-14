@@ -2,7 +2,6 @@ package platform
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -16,14 +15,16 @@ import (
 type GeminiAccess uint8
 
 const (
-	AccessNormal  GeminiAccess = iota // 正常可访问
-	AccessBlocked                     // 封锁名单内
-	AccessSuspect                     // 封锁名单内但功能标记异常，可能已解封
+	AccessUnknown    GeminiAccess = iota // 零值：没有取得有效页面判定
+	AccessNormal                         // 页面检测确认可访问
+	AccessBlocked                        // 明确不支持的地区
+	AccessSuspect                        // 封锁名单与功能标记矛盾
+	AccessRegionOnly                     // Gemini 页面触发验证盾，但 Google 政策页显示出口地区受支持
 )
 
 // GeminiStatus Gemini 检测结果
 type GeminiStatus struct {
-	Region string // ISO 3166-1 alpha-2，空 = 不可访问
+	Region string // ISO 3166-1 alpha-2，表示检测得到的地区
 	IsEU   bool   // 受欧盟法规约束
 	Access GeminiAccess
 }
@@ -69,10 +70,13 @@ var blockedRegions = map[string]bool{
 //
 // 返回值说明：
 //   - (status, nil)              → 成功，status.Region 有值
-//   - (empty, ErrGeminiBotDetected) → IP 被风控，非地区封锁，调用方应降级到 CheckGeminiByCountry
+//   - (empty, ErrGeminiBotDetected) → 遇到验证盾；调用方可回退到 Google 政策页确认出口地区
 //   - (empty, otherErr)          → 网络不可达或其他错误
 //   - (empty, nil)               → 请求成功但未能解析地区（页面结构变化）
 func CheckGemini(client *http.Client) (GeminiStatus, error) {
+	if client == nil {
+		return GeminiStatus{}, errors.New("gemini: HTTP client is nil")
+	}
 	localClient := *client
 
 	var botDetected bool // 闭包捕获，CheckRedirect 触发时标记
@@ -105,21 +109,20 @@ func CheckGemini(client *http.Client) (GeminiStatus, error) {
 	}
 	defer resp.Body.Close()
 
-	// bot 检测：被重定向到 /sorry/ 后停止，最终落在非 200 页面
+	// /sorry/ 的响应体不包含 Gemini 地区特征；立即返回并由调用方回退政策页，
+	// 避免为了丢弃的验证盾页面再读取最多 1 MiB。
 	if botDetected {
 		return GeminiStatus{}, ErrGeminiBotDetected
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		// 非 200 且非 sorry，视为地区不可访问（如 403/451）
-		return GeminiStatus{}, fmt.Errorf("gemini: unexpected status %d", resp.StatusCode)
-	}
-
-	limitReader := io.LimitReader(resp.Body, 1024*1024)
-
-	body, err := io.ReadAll(limitReader)
+	// Gemini 首页较大；地区特征位于初始化数据中，读取前 1 MiB 足够解析。
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
 	if err != nil && err != io.EOF {
 		return GeminiStatus{}, err
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return GeminiStatus{}, retryableHTTPError("Gemini", resp.StatusCode)
 	}
 
 	m := reRegion.FindSubmatch(body)
@@ -147,23 +150,6 @@ func CheckGemini(client *http.Client) (GeminiStatus, error) {
 	return GeminiStatus{Region: region, IsEU: isEU, Access: access}, nil
 }
 
-// CheckGeminiByCountry 降级判断：无特征码，仅根据 alpha-2 国家码判断封锁状态
-// 只能区分 AccessNormal / AccessBlocked，无法识别 AccessSuspect
-// 用于 CheckGemini 触发 bot 检测时的兜底
-func CheckGeminiByCountry(alpha2 string) GeminiStatus {
-	if alpha2 == "" {
-		return GeminiStatus{}
-	}
-	isEU := euMembers[alpha2]
-	// 需要 alpha-3 查 blockedRegions，转换一次
-	c := countries.ByName(alpha2)
-	a3 := c.Alpha3()
-	if blocked, inList := blockedRegions[a3]; inList && blocked {
-		return GeminiStatus{Region: alpha2, IsEU: isEU, Access: AccessBlocked}
-	}
-	return GeminiStatus{Region: alpha2, IsEU: isEU, Access: AccessNormal}
-}
-
 func toAlpha2(a3 string) string {
 	c := countries.ByName(a3)
 	if c == countries.Unknown {
@@ -175,4 +161,24 @@ func toAlpha2(a3 string) string {
 func matchTrue(re *regexp.Regexp, body []byte) bool {
 	m := re.FindSubmatch(body)
 	return m != nil && string(m[1]) == "true"
+}
+
+// CheckGeminiByCountry 在 Gemini 首页触发验证盾时，仅根据 Google 政策页识别的
+// 出口地区作高置信度回退。该结果不是 Gemini 页面直连成功，因此使用 AccessRegionOnly。
+func CheckGeminiByCountry(alpha2 string) GeminiStatus {
+	alpha2 = strings.ToUpper(strings.TrimSpace(alpha2))
+	if len(alpha2) != 2 {
+		return GeminiStatus{}
+	}
+
+	country := countries.ByName(alpha2)
+	if country == countries.Unknown {
+		return GeminiStatus{}
+	}
+	a3 := country.Alpha3()
+	isEU := euMembers[alpha2]
+	if blocked, ok := blockedRegions[a3]; ok && blocked {
+		return GeminiStatus{Region: alpha2, IsEU: isEU, Access: AccessBlocked}
+	}
+	return GeminiStatus{Region: alpha2, IsEU: isEU, Access: AccessRegionOnly}
 }

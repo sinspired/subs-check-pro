@@ -294,6 +294,13 @@ node-loc:
 # false: 保留
 drop-bad-cf-nodes: false
 
+# -----------IP风险-----------
+# IPQualityScore IP 风险检测 API Key，需要到 https://www.ipqualityscore.com/create-account 注册，免费申请
+ip-risk-api-key-ipqualityscore: ''
+
+# useIPDB IP 风险检测 API Key，需要到 https://www.abuseipdb.com/register 注册，免费申请
+ip-risk-api-key-abuseipdb: ''
+
 # -----------ISP检测-----------
 # 是否开启出口 ISP 类型检测（机房/住宅/移动/商宽/教育/政府/银行等）
 # 默认关闭，设置为 true 开启

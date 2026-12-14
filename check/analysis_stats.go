@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sinspired/subs-check-pro/v3/check/platform"
 	"github.com/sinspired/subs-check-pro/v3/config"
 	proxyutils "github.com/sinspired/subs-check-pro/v3/proxy"
 	"github.com/sinspired/subs-check-pro/v3/save/method"
@@ -31,15 +32,6 @@ var (
 
 	// 通用国旗匹配: 匹配 🇺🇸, 🇯🇵 等
 	reFlag = regexp.MustCompile(`[\x{1F1E6}-\x{1F1FF}]{2}`)
-
-	// 流媒体解锁特征
-	reMediaGPT = regexp.MustCompile(`(?i)GPT`)
-	reMediaGM  = regexp.MustCompile(`(?i)GM|Gemini`)
-	reMediaCP  = regexp.MustCompile(`(?i)CP|Copilot`)
-	reMediaTK  = regexp.MustCompile(`(?i)TK|TikTok`)
-	reMediaYT  = regexp.MustCompile(`(?i)YT|YouTube`)
-	reMediaNF  = regexp.MustCompile(`(?i)NF|Netflix`)
-	reMediaDis = regexp.MustCompile(`(?i)D\+|Disney`)
 )
 
 // LastCheckResultStr 用于给 GUI 状态栏展示
@@ -54,9 +46,10 @@ type AnalysisStats struct {
 	CFCon      map[string]int // ¹⁺ (一致)
 	CFBlock    map[string]int // ⁻¹ (proxyIP 异常)
 	NonCF      map[string]int // ² (独立VPS)
-	Media      map[string]int
-	SpeedSum   int // 速度总和
-	SpeedCount int // 参与测速数量
+	Media      map[string]int // 已确认的媒体/AI 正向结果
+	IPRisk     map[string]int // IP 风险评分分布，按原始百分比统计
+	SpeedSum   int            // 速度总和
+	SpeedCount int            // 参与测速数量
 }
 
 func newAnalysisStats() *AnalysisStats {
@@ -68,6 +61,7 @@ func newAnalysisStats() *AnalysisStats {
 		CFBlock:   make(map[string]int),
 		NonCF:     make(map[string]int),
 		Media:     make(map[string]int),
+		IPRisk:    make(map[string]int),
 	}
 }
 
@@ -97,6 +91,9 @@ func (pc *ProxyChecker) GenerateAnalysisReport() {
 		subURL, _ := result.Proxy["sub_url"].(string)
 		pType, _ := result.Proxy["type"].(string)
 		name, _ := result.Proxy["name"].(string)
+		detectedMedia := collectPlatformResultTags(result)
+		ipRiskScore := strings.TrimSpace(result.IPRisk)
+		hasIPRiskScore := reSegIPRiskTag.MatchString(ipRiskScore)
 
 		update := func(s *AnalysisStats) {
 			s.Total++
@@ -144,32 +141,13 @@ func (pc *ProxyChecker) GenerateAnalysisReport() {
 				}
 			}
 
-			// AI解锁
-			if reMediaGPT.MatchString(name) {
-				if strings.Contains(name, "GPT⁺") {
-					s.Media["GPT+"]++
-				} else {
-					s.Media["GPT"]++
-				}
+			// 只统计结构化检测结果中的正向字段，避免节点原名中的 GPT、X、NF 等普通文本
+			// 被误计为解锁结果；部分可达结果单独记录，不冒充完整可用。
+			for mediaName := range detectedMedia {
+				s.Media[mediaName]++
 			}
-			if reMediaGM.MatchString(name) {
-				s.Media["Gemini"]++
-			}
-			if reMediaCP.MatchString(name) {
-				s.Media["Copilot"]++
-			}
-			// 流媒体解锁
-			if reMediaNF.MatchString(name) {
-				s.Media["Netflix"]++
-			}
-			if reMediaYT.MatchString(name) {
-				s.Media["YouTube"]++
-			}
-			if reMediaTK.MatchString(name) {
-				s.Media["TikTok"]++
-			}
-			if reMediaDis.MatchString(name) {
-				s.Media["Disney+"]++
+			if hasIPRiskScore {
+				s.IPRisk[ipRiskScore]++
 			}
 		}
 
@@ -306,7 +284,13 @@ func saveDetailedAnalysis(global *AnalysisStats, subs map[string]*AnalysisStats,
 	sb.WriteString("  check_success_limit: ")
 	sb.WriteString(strconv.FormatInt(int64(config.GlobalConfig.SuccessLimit), 10))
 	sb.WriteString("\n")
+	sb.WriteString("  media_check_enabled: ")
+	sb.WriteString(strconv.FormatBool(mediaON))
 	sb.WriteString("\n")
+	sb.WriteString("\n")
+
+	// 本次启用的检测目标。统计分布只记录实际取得正向证据的节点。
+	writeConfiguredPlatforms(&sb, config.GlobalConfig.Platforms)
 
 	// 2. 全局统计 (可视化友好结构)
 	sb.WriteString("global_analysis:\n")
@@ -319,6 +303,8 @@ func saveDetailedAnalysis(global *AnalysisStats, subs map[string]*AnalysisStats,
 	sb.WriteString("  protocol_distribution:")
 	sb.WriteString(formatMap(global.Types, "    "))
 	sb.WriteString("\n")
+
+	writePlatformResultStats(&sb, global, "  ")
 
 	sb.WriteString("  quality_metrics:\n")
 	ratio := float64(getSum(global.CFCon)) / float64(max(1, global.Total)) * 100
@@ -394,6 +380,7 @@ func saveDetailedAnalysis(global *AnalysisStats, subs map[string]*AnalysisStats,
 			sb.WriteString("    top_locations: [")
 			sb.WriteString(getTopKeys(st.Countries, 3))
 			sb.WriteString("]\n")
+			writePlatformResultStats(&sb, st, "    ")
 		} else {
 			sbBad.WriteString("  - url: ")
 			sbBad.WriteString(u)
@@ -477,6 +464,98 @@ func buildRemoteSubsYAML(remotes []proxyutils.RemoteStat) string {
 	return sb.String()
 }
 
+// collectPlatformResultTags 从结构化检测结果统计正向服务标记，不解析节点显示名称。
+// YouTube 页面正向可访问即计入；Premium/广告投放受限不等于 YouTube 服务不可访问。
+func collectPlatformResultTags(result Result) map[string]struct{} {
+	tags := make(map[string]struct{})
+	// 对外统计仅区分 GPT+（完整客户端可用）与 GPT（仅网页/单入口可用），
+	// 不再额外输出含义重叠的 OpenAI 汇总项。
+	if result.Openai {
+		tags["GPT+"] = struct{}{}
+	} else if result.OpenaiWeb {
+		tags["GPT"] = struct{}{}
+	}
+	switch result.Gemini.Access {
+	case platform.AccessNormal:
+		tags["Gemini"] = struct{}{}
+	case platform.AccessRegionOnly:
+		tags["Geminiˀ"] = struct{}{}
+	}
+	if result.Copilot && result.CopilotAPI {
+		tags["Copilot"] = struct{}{}
+	} else if result.Copilot {
+		tags["Copilotˀ"] = struct{}{}
+	}
+	if result.Claude {
+		if result.ClaudeRegionUnconfirmed {
+			tags["Claudeˀ"] = struct{}{}
+		} else {
+			tags["Claude"] = struct{}{}
+		}
+	}
+	if result.Netflix {
+		tags["Netflix"] = struct{}{}
+	}
+	if result.Disney {
+		tags["Disney+"] = struct{}{}
+	}
+	if result.Youtube != "" {
+		tags["YouTube"] = struct{}{}
+	}
+	if result.TikTok != "" {
+		tags["TikTok"] = struct{}{}
+	}
+	if result.X {
+		tags["X"] = struct{}{}
+	}
+	if result.Spotify {
+		tags["Spotify"] = struct{}{}
+	}
+	if result.MuseStatus == "Yes" {
+		tags["Muse AI"] = struct{}{}
+	}
+	return tags
+}
+
+var mediaReportOrder = []string{
+	"GPT+", "GPT", "Gemini", "Geminiˀ", "Copilot", "Copilotˀ", "Claude", "Claudeˀ",
+	"Netflix", "Disney+", "YouTube", "TikTok", "X", "Spotify", "Muse AI",
+}
+
+// writeConfiguredPlatforms 输出本次启用的全部检测目标，使用 YAML 安全的双引号标量。
+func writeConfiguredPlatforms(sb *strings.Builder, platforms []string) {
+	if len(platforms) == 0 {
+		sb.WriteString("configured_platforms: []\n\n")
+		return
+	}
+	sb.WriteString("configured_platforms:\n")
+	for _, plat := range platforms {
+		sb.WriteString("  - ")
+		sb.WriteString(strconv.Quote(plat))
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+}
+
+// writePlatformResultStats 写出平台正向结果数，以及独立的 IP 风险评分统计。
+func writePlatformResultStats(sb *strings.Builder, stats *AnalysisStats, indent string) {
+	sb.WriteString(indent);sb.WriteString("platform_results:\n")
+	for _, name := range mediaReportOrder {
+		sb.WriteString(indent);sb.WriteString("  ")
+		sb.WriteString(strconv.Quote(name))
+		sb.WriteString(": ")
+		sb.WriteString(strconv.Itoa(stats.Media[name]))
+		sb.WriteString("\n")
+	}
+	sb.WriteString(indent);sb.WriteString("ip_risk:\n")
+	sb.WriteString(indent);sb.WriteString("  scored_count: ")
+	sb.WriteString(strconv.Itoa(getSum(stats.IPRisk)))
+	sb.WriteString("\n")
+	sb.WriteString(indent);sb.WriteString("  score_distribution:")
+	sb.WriteString(formatMap(stats.IPRisk, indent+"    "))
+	sb.WriteString("\n")
+}
+
 // generateSummary 生成单段落详细摘要
 func generateSummary(s *AnalysisStats) string {
 	if s.Total == 0 {
@@ -499,8 +578,9 @@ func generateSummary(s *AnalysisStats) string {
 	}
 
 	// 3. 分类获取流媒体和 AI 的前几名
-	topMedia := getTopFiltered(s.Media, []string{"Netflix", "YouTube", "Disney+", "TikTok"}, 5)
-	topAI := getTopFiltered(s.Media, []string{"GPT", "GPT+", "Gemini", "Copilot"}, 4)
+	topMedia := getTopFiltered(s.Media, []string{"Netflix", "YouTube", "Disney+", "TikTok", "Spotify", "X", "Muse AI"}, 7)
+	topAI := getTopFiltered(s.Media, []string{"GPT", "GPT+", "Gemini", "Geminiˀ", "Copilot", "Copilotˀ", "Claude", "Claudeˀ"}, 5)
+	ipRiskCount := getSum(s.IPRisk)
 
 	var speedText string
 	if speedON {
@@ -515,7 +595,8 @@ func generateSummary(s *AnalysisStats) string {
 		"覆盖 " + strconv.Itoa(len(s.Countries)) + " 个国家/地区 [Top: " + topCountry + "]; " +
 		lineFeature + " [CF 中转 " + strconv.FormatFloat(cfRatio, 'f', 1, 64) +
 		"%, VPS " + strconv.FormatFloat(vpsRatio, 'f', 1, 64) + "%]; " +
-		"流媒体解锁: [" + topMedia + "]; AI 解锁[" + topAI + "]; " +
+		"流媒体/社交解锁: [" + topMedia + "]; AI 解锁[" + topAI + "]; " +
+		"IP 风险评分: " + strconv.Itoa(ipRiskCount) + " 个; " +
 		"代理协议: " + getTopKeys(s.Types, 10) + "。"
 }
 
@@ -533,8 +614,6 @@ func logSummary(s *AnalysisStats) {
 		"耗时", prettyDuration(CheckDuration),
 		"CF", strconv.FormatFloat(cfRatio, 'f', 0, 64)+"%",
 		"VPS", strconv.FormatFloat(vpsRatio, 'f', 0, 64)+"%",
-		// "媒体解锁", getTopFiltered(s.Media, []string{"Netflix", "YouTube", "Disney+", "TikTok"}, 5),
-		// "AI解锁", getTopFiltered(s.Media, []string{"GPT", "GPT+", "Gemini"}, 3),
 		"协议", getTopKeys(s.Types, 10),
 	)
 }
@@ -584,8 +663,7 @@ func getTopFiltered(m map[string]int, filter []string, limit int) string {
 	}
 
 	for k, v := range m {
-		// 检查是否在过滤名单内 (如果是 GPT-US 等前缀匹配也可在此调整)
-		if filterMap[k] || strings.HasPrefix(k, "YT") || strings.HasPrefix(k, "TK") {
+		if filterMap[k] && v > 0 {
 			filtered = append(filtered, kv{k, v})
 		}
 	}
