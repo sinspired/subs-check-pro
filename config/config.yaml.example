@@ -293,6 +293,12 @@ node-loc:
 # true: 丢弃
 # false: 保留
 drop-bad-cf-nodes: false
+# 是否对包含 proxyip=<域名> 的节点（xhttp/ws/h2/grpc）走 DoH 解析（受 ipv6 开关控制兼容 A/AAAA）并裂变为独立 IP 节点（保留原节点）
+proxyip-split: true
+# 是否将 server 为域名的节点解析为独立 IP 节点（保留原节点，受 ipv6 开关控制兼容 IPv4/IPv6）
+server-split: true
+# 当节点同时命中 proxyip 域名和 server 域名时，是否进行级联乘积裂变（true=乘积展开，false=各自仅对原始节点裂变）
+cross-split: true
 
 # -----------IP风险-----------
 # IPQualityScore IP 风险检测 API Key，需要到 https://www.ipqualityscore.com/create-account 注册，免费申请

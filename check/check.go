@@ -337,6 +337,14 @@ func Check() ([]Result, []map[string]any, error) {
 		slog.Info("已加载历次检测可用节点", "数量", historyResultLength)
 	}
 
+	// 对带有 proxyip=<域名> 的节点保留原节点并按解析出的 IP 裂变新节点
+	CurrentStepName.Store("ProxyIP 裂变解析")
+	var fissionCount int
+	proxies = expandSplitNodes(proxies)
+	if fissionCount > 0 {
+		slog.Info("ProxyIP 裂变新增节点", "新增", fissionCount, "总数量", len(proxies))
+	}
+
 	CurrentStepName.Store("节点乱序")
 
 	// 假设有 15 个相似的 IP/域名

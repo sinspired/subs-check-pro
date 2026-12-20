@@ -184,6 +184,9 @@ type Config struct {
 	MaxMindDBUpdateNotify bool     `yaml:"maxmind-db-update-notify"`
 	MaxMindDBPath         string   `yaml:"maxmind-db-path"`
 	DropBadCfNodes        bool     `yaml:"drop-bad-cf-nodes"`
+	ProxyIPSplit          bool     `yaml:"proxyip-split"`
+	ServerSplit           bool     `yaml:"server-split"`
+	CrossSplit            bool     `yaml:"cross-split"`
 	EnhancedTag           bool     `yaml:"enhanced-tag"`
 	SuccessLimit          int32    `yaml:"success-limit"`
 	NodePrefix            string   `yaml:"node-prefix"`
