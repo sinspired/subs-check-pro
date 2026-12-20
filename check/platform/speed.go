@@ -1,3 +1,4 @@
+// check\platform\speed.go
 package platform
 
 import (

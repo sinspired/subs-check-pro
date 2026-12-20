@@ -11,6 +11,8 @@ import (
 )
 
 var (
+	// "INNERTUBE_CONTEXT_GL":"US"
+	// "GL":"US"
 	// reYoutubeGL 提取 INNERTUBE_CONTEXT_GL 国家码（大写 ISO 3166-1 alpha-2）
 	reYoutubeGL          = regexp.MustCompile(`(?i)"INNERTUBE_CONTEXT_GL"\s*:\s*"([A-Z]{2})"`)
 	reYoutubeCountry     = regexp.MustCompile(`(?i)"countryCode"\s*:\s*"([A-Z]{2})"`)

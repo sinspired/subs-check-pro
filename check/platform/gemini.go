@@ -30,6 +30,8 @@ type GeminiStatus struct {
 }
 
 var (
+	// "",2,1,200,"CHN",null,null
+	// [1,null,null,40400,658,"USA"
 	// viewer session 策略层: [1,null,null,<id>,<num>,"<ALPHA3>","<lang>",...]
 	reRegion = regexp.MustCompile(`\[1,null,null,\d+,\d+,\\?"([A-Z]{3})\\?"`)
 	// bw5YWe: 货币政策

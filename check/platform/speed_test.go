@@ -1,3 +1,4 @@
+// check\platform\speed_test.go
 package platform
 
 import (

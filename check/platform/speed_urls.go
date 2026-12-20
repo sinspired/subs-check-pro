@@ -1,3 +1,4 @@
+// check\platform\speed_urls.go
 package platform
 
 // SpeedTestURLs 测速专用URL列表（随机选择使用），所有文件>80MB，支持并发下载

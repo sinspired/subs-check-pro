@@ -10,7 +10,11 @@ import (
 )
 
 // Vcenbf 是 policies.google.com 匿名页面中的出口国家代码（ISO 3166-1 alpha-2）。
+// NeedFIX:
 var rePoliciesCountryCode = regexp.MustCompile(`"Vcenbf"\s*:\s*"([A-Z]{2})"`)
+
+// "AA2YrTuNTDrifqkzeklsGQ5JsORPIYYHBQ","",2,1,200,"USA",null,null,"269","545"
+// [1,null,null,40400,545,"USA",
 
 // 兼容旧版政策页中的 alpha-3 国家代码。
 var rePoliciesCountry = regexp.MustCompile(`\d,\d,200,"([A-Z]{3})"`)
