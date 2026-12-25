@@ -44,6 +44,15 @@ func NormalizeNode(m map[string]any) bool {
 	for _, field := range []string{
 		"tls", "udp", "skip-cert-verify", "tfo",
 		"allow-insecure", "xudp", "reuse-addr", "disable-sni",
+		// Naive / ShadowQUIC
+		"udp-over-tcp", "udp-over-stream", "zero-rtt",
+		// EasyTier
+		"dhcp", "secure-mode", "no-listener", "accept-dns",
+		"enable-exit-node", "enable-encryption", "private-mode",
+		"latency-first", "disable-p2p", "enable-kcp-proxy",
+		"disable-kcp-input", "enable-quic-proxy", "disable-quic-input",
+		// ZeroTier
+		"low-bandwidth", "encrypted-hello", "remote-dns-resolve",
 	} {
 		if val, ok := m[field]; ok {
 			// 如果已经是 bool，跳过，避免不必要的写入
@@ -153,8 +162,19 @@ func NormalizeNode(m map[string]any) bool {
 	normalizeWsFields(m)
 
 	// 5. 终极有效性校验（零分配路径）
-	// 豁免本地和特殊策略类型（direct, reject, dns 等）
-	if t != "direct" && t != "reject" && t != "dns" {
+	// EasyTier / ZeroTier 是 overlay 组网节点，不使用传统 server + port。
+	switch t {
+	case "direct", "reject", "dns":
+		// 本地和特殊策略类型不需要远端地址。
+	case "easytier":
+		if strField(m, "network-name") == "" {
+			return false
+		}
+	case "zerotier":
+		if strField(m, "network") == "" {
+			return false
+		}
+	default:
 		var server string
 		switch sv := m["server"].(type) {
 		case string:
@@ -175,7 +195,6 @@ func NormalizeNode(m map[string]any) bool {
 			return false
 		}
 	}
-
 	return true
 }
 
