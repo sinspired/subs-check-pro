@@ -1,6 +1,8 @@
 package platform
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,11 +13,38 @@ import (
 // x.com 当前经 Cloudflare 提供；twitter.com 也会回到同一站点/CDN，不能作为独立绕行入口。
 // 若遇到 CDN 挑战、代理错误页或 IPv6 地址展示页，均不算正向证据。
 func CheckX(httpClient *http.Client) (bool, error) {
+	return CheckXWithContext(context.Background(), httpClient)
+}
+
+// CheckXWithContext allows cancellation of an in-flight homepage request.
+func CheckXWithContext(ctx context.Context, httpClient *http.Client) (bool, error) {
 	if httpClient == nil {
 		return false, fmt.Errorf("X: HTTP client is nil")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	localClient := *httpClient
+	previousRedirect := localClient.CheckRedirect
+	localClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req == nil || req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
+			return http.ErrUseLastResponse
+		}
+		host := strings.ToLower(req.URL.Hostname())
+		if host != "x.com" && host != "www.x.com" {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 10 {
+			return errors.New("X homepage redirected more than 10 times")
+		}
+		if previousRedirect != nil {
+			return previousRedirect(req, via)
+		}
+		return nil
+	}
 	const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	req, err := http.NewRequest(http.MethodGet, "https://x.com/", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://x.com/", nil)
 	if err != nil {
 		return false, err
 	}
@@ -25,9 +54,12 @@ func CheckX(httpClient *http.Client) (bool, error) {
 	req.Header.Set("Sec-Fetch-Mode", "navigate")
 	req.Header.Set("Sec-Fetch-Site", "none")
 
-	resp, err := httpClient.Do(req)
+	resp, err := localClient.Do(req)
 	if err != nil {
 		return false, err
+	}
+	if resp == nil || resp.Body == nil {
+		return false, errors.New("X: empty HTTP response")
 	}
 	defer resp.Body.Close()
 
@@ -51,6 +83,9 @@ func CheckX(httpClient *http.Client) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(string(body), "\ufeff")), "IPv6") {
+		return false, nil
+	}
 	if isCloudflareBlock(resp, body) || strings.EqualFold(resp.Header.Get("CF-Mitigated"), "challenge") {
 		return false, nil
 	}
@@ -62,26 +97,19 @@ func looksLikeXHomepage(body string) bool {
 	if !strings.Contains(lower, "<html") {
 		return false
 	}
-	markers := []string{
-		// 当前 X Web 客户端使用 abs.twimg.com/x-web/... 的入口脚本。
-		"abs.twimg.com/x-web/",
-		// 兼容旧版 Web 客户端与首页 SSR 中的稳定标记。
-		"twitter-site-verification",
-		"api.x.com",
-		"client-web",
-		"log in to x",
-		"data-testid=\"primarycolumn\"",
+	// The current X Web entry script is a strong app-shell marker.
+	if strings.Contains(lower, "abs.twimg.com/x-web/") {
+		return true
 	}
-	for _, marker := range markers {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
+	// Older SSR pages are accepted only when multiple X-specific markers agree;
+	// generic strings such as "api.x.com" or "log in to x" are not sufficient.
+	hasPrimaryColumn := strings.Contains(lower, `data-testid="primarycolumn"`)
+	hasVerificationAndAPI := strings.Contains(lower, "twitter-site-verification") && strings.Contains(lower, "api.x.com")
+	return hasPrimaryColumn || hasVerificationAndAPI
 }
 
-// CheckXCloudflareRegion 通过 X 自身的 Cloudflare Trace 获取服务端识别的出口地区。
-// 只在 X 首页已确认可用、且其他 Cloudflare 服务没有提供一致地区时调用。
+// CheckXCloudflareRegion uses X's own Cloudflare trace as a lightweight
+// fallback for edge-region identification. It does not determine X availability.
 func CheckXCloudflareRegion(httpClient *http.Client) (string, error) {
 	return getTraceRegion(httpClient, "https://x.com/cdn-cgi/trace")
 }

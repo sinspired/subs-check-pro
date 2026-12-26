@@ -86,11 +86,11 @@ type Result struct {
 	OpenaiRegion              string
 	OpenaiTraceIP             string // ChatGPT Cloudflare Trace 返回的代理出口 IP。
 	ClaudeTraceIP             string // Claude Cloudflare Trace 返回的代理出口 IP。
-	XRegion                   string // X 站点 Cloudflare Trace 地区，仅作为 CDN 地理信号。
 	Copilot                   bool
 	CopilotAPI                bool
 	CopilotRegion             string
 	X                         bool
+	XRegion                   string // X 自身的 Cloudflare Trace 地区，仅作为 Cloudflare 边缘地理信号。
 	Youtube                   string
 	YoutubePageRegion         string // YouTube 页面原始地区码，供最终交叉核验。
 	YoutubeCNMarked           bool   // YouTube 命中 CN 隐形标记，不能将其地区码当作真实出口位置。
@@ -1158,7 +1158,7 @@ func mediaCheck(job *ProxyJob, db *maxminddb.Reader, ctx context.Context) {
 }
 
 // finalizeMediaRegionEvidence 在所有用户启用的平台检测结束后，统一做一次地区交叉核验。
-// Google（YouTube/Gemini/政策页）只算一个来源组；Cloudflare（GPT/Claude/X Trace）只修正 CDN 后缀，
+// Google（YouTube/Gemini/政策页）只算一个来源组；Cloudflare（GPT/Claude Trace）只修正 CDN 后缀，
 // 不参与真实出口国家投票。至少两个独立服务组一致时，才修正 IP 地理库的首段国家码。
 func finalizeMediaRegionEvidence(job *ProxyJob, httpClient *http.Client, ctx context.Context) {
 	if job == nil {
@@ -1197,7 +1197,8 @@ func finalizeMediaRegionEvidence(job *ProxyJob, httpClient *http.Client, ctx con
 		}
 	}
 
-	// GPT/Claude 已有任一一致的 Trace 地区时，不再请求 X；只有缺失或冲突时才尝试 x.com 的 Trace。
+	// 已有明确的 Cloudflare 地区结论时避免重复请求；缺失或来源冲突时，才用 X Trace 补充。
+	// X 首页可用性已由 CheckX 独立确认；Trace 只提供地区信号，不参与解锁判断。
 	if job.Result.X && cloudflareRegion(job.Result) == "" {
 		if region, err := platform.CheckXCloudflareRegion(httpClient); err == nil && isValidRegionCode(region) {
 			job.Result.XRegion = strings.ToUpper(region)
@@ -1220,7 +1221,7 @@ func isValidRegionCode(region string) bool {
 	return len(region) == 2 && region[0] >= 'A' && region[0] <= 'Z' && region[1] >= 'A' && region[1] <= 'Z'
 }
 
-// cloudflareRegion 将 GPT、Claude、X 的 Cloudflare Trace 合并成一个来源组，不重复投票。
+// cloudflareRegion 将 GPT、Claude、X 与独立 Cloudflare Trace 合并成一个来源组，不重复计为独立网络来源。
 func cloudflareRegion(result Result) string {
 	counts := make(map[string]int, 4)
 	total := 0
@@ -1553,7 +1554,7 @@ func checkOnePlatform(job *ProxyJob, plat string, mediaClient *http.Client, db *
 		var ok bool
 		err := mediaRetry(ctx, func() error {
 			var e error
-			ok, e = platform.CheckX(mediaClient)
+			ok, e = platform.CheckXWithContext(ctx, mediaClient)
 			return e
 		})
 		job.Result.X = err == nil && ok

@@ -602,19 +602,6 @@ func TestTikTokMissingRegionRemainsUnknown(t *testing.T) {
 	}
 }
 
-func TestCheckXCloudflareRegionUsesXTrace(t *testing.T) {
-	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.Host != "x.com" || req.URL.Path != "/cdn-cgi/trace" {
-			t.Fatalf("unexpected X trace URL: %s", req.URL)
-		}
-		return mockResponse(req, http.StatusOK, "fl=abc\nloc=CA\nip=192.0.2.1\n"), nil
-	})}
-	region, err := CheckXCloudflareRegion(client)
-	if err != nil || region != "CA" {
-		t.Fatalf("CheckXCloudflareRegion() = (%q, %v), want CA", region, err)
-	}
-}
-
 func TestCheckOpenAIRegionUsesChatGPTCloudflareTrace(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host != "chatgpt.com" || req.URL.Path != "/cdn-cgi/trace" {
@@ -809,6 +796,34 @@ func TestCheckXRejectsIPv6AddressOnlyFallbackPage(t *testing.T) {
 	ok, err := CheckX(client)
 	if err != nil || ok {
 		t.Fatalf("CheckX() = (%v, %v), want Unknown for an IPv6-address-only page", ok, err)
+	}
+}
+
+func TestCheckXRejectsPlainIPv6FallbackText(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "x.com" || req.URL.Path != "/" {
+			t.Fatalf("unexpected X endpoint: %s", req.URL)
+		}
+		return mockResponse(req, http.StatusOK, "IPv6\n"), nil
+	})}
+	ok, err := CheckX(client)
+	if err != nil || ok {
+		t.Fatalf("CheckX() = (%v, %v), want false for plain IPv6 fallback", ok, err)
+	}
+}
+
+func TestCheckXRejectsOffSiteRedirect(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "x.com" {
+			t.Fatalf("off-site redirect must not be followed: %s", req.URL)
+		}
+		resp := mockResponse(req, http.StatusMovedPermanently, "", nil)
+		resp.Header.Set("Location", "https://example.org/")
+		return resp, nil
+	})}
+	ok, err := CheckX(client)
+	if err != nil || ok {
+		t.Fatalf("CheckX() = (%v, %v), want false for off-site redirect", ok, err)
 	}
 }
 
@@ -1168,5 +1183,18 @@ func TestNetflixDetailedExtractsRegionFromLocalizedTitleURL(t *testing.T) {
 	result, err := CheckNetflixDetailed(client)
 	if err != nil || !result.RegionalCatalog || result.Region != "GB" {
 		t.Fatalf("CheckNetflixDetailed() = (%+v, %v), want regional title access in GB", result, err)
+	}
+}
+
+func TestCheckXCloudflareRegionUsesXTrace(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "x.com" || req.URL.Path != "/cdn-cgi/trace" {
+			t.Fatalf("unexpected X trace URL: %s", req.URL)
+		}
+		return mockResponse(req, http.StatusOK, "fl=abc\nloc=CA\nip=192.0.2.1\n"), nil
+	})}
+	region, err := CheckXCloudflareRegion(client)
+	if err != nil || region != "CA" {
+		t.Fatalf("CheckXCloudflareRegion() = (%q, %v), want CA", region, err)
 	}
 }
