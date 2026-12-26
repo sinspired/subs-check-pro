@@ -3,28 +3,26 @@ package check
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"maps"
 	"net"
-	"net/http"
 	"net/netip"
-	"net/url"
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/sinspired/subs-check-pro/v3/config"
 	proxyutils "github.com/sinspired/subs-check-pro/v3/proxy"
 )
 
 const (
-	maxProxyIPFissionIPs = 8
-	maxServerSplitIPs    = 8
+	maxProxyIPFissionIPs   = 8
+	maxServerSplitIPs      = 8
+	maxSplitDNSConcurrency = 256
+	splitDNSLookupTimeout  = 5 * time.Second
 )
 
 var (
@@ -54,12 +52,16 @@ func expandSplitNodes(proxies []map[string]any) []map[string]any {
 		existingKeys[splitDedupKey(p)] = struct{}{}
 	}
 
-	var keyMu sync.Mutex
+	// 先合并收集所有裂变 DNS 任务，再交给同一个高并发池处理。
+	// 这样 ProxyIP、Server、CrossSplit 共享 Resolver、并发预算和本轮成功/失败缓存。
+	CurrentStepName.Store("域名裂变 DNS 解析")
+	dnsHosts := collectSplitDNSHosts(proxies, origCount)
+	dnsResults := resolveSplitDNSHosts(dnsHosts)
 
 	if config.GlobalConfig.ProxyIPSplit {
 		CurrentStepName.Store("ProxyIP 裂变解析")
 		var added int
-		proxies, added = expandProxyIPNodes(proxies, origCount, existingKeys, &keyMu)
+		proxies, added = expandProxyIPNodes(proxies, origCount, existingKeys, dnsResults)
 		if added > 0 {
 			slog.Info("ProxyIP 裂变新增节点", "新增", added, "总数量", len(proxies))
 		}
@@ -69,11 +71,11 @@ func expandSplitNodes(proxies []map[string]any) []map[string]any {
 		CurrentStepName.Store("Server 域名裂变解析")
 		scanCount := origCount
 		if config.GlobalConfig.CrossSplit {
-			// 开启级联裂变时，同时扫描前面 ProxyIP 裂变出的新节点，做乘积展开
+			// 开启级联裂变时，同时扫描前面 ProxyIP 裂变出的新节点，做乘积展开。
 			scanCount = len(proxies)
 		}
 		var added int
-		proxies, added = expandServerNodes(proxies, scanCount, existingKeys, &keyMu)
+		proxies, added = expandServerNodes(proxies, scanCount, existingKeys, dnsResults)
 		if added > 0 {
 			slog.Info("Server 域名裂变新增节点", "新增", added, "总数量", len(proxies))
 		}
@@ -209,79 +211,172 @@ func parseProxyIPEntries(rawVal string) []proxyIPEntry {
 	return entries
 }
 
-func queryDoHRecord(httpClient *http.Client, host string, qtype int) ([]netip.Addr, error) {
-	apiURL := fmt.Sprintf("https://dns.google/resolve?name=%s&type=%d", url.QueryEscape(host), qtype)
-	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return nil, err
-	}
-	var dohResp struct {
-		Status int `json:"Status"`
-		Answer []struct {
-			Type int    `json:"type"`
-			Data string `json:"data"`
-		} `json:"Answer"`
-	}
-	if err := json.Unmarshal(body, &dohResp); err != nil {
-		return nil, err
-	}
-	var addrs []netip.Addr
-	for _, ans := range dohResp.Answer {
-		if ans.Type != qtype {
-			continue
-		}
-		if addr, err := netip.ParseAddr(strings.TrimSpace(ans.Data)); err == nil {
-			addrs = append(addrs, addr)
-		}
-	}
-	return addrs, nil
+// normalizeSplitHost 统一 DNS 缓存键，避免大小写和末尾点造成重复查询。
+func normalizeSplitHost(host string) string {
+	host = strings.TrimSpace(host)
+	host = strings.Trim(host, "[]")
+	host = strings.TrimSuffix(host, ".")
+	return strings.ToLower(host)
 }
 
-func resolveProxyIPOverDoH(httpClient *http.Client, host string, enableIPv6 bool) ([]string, error) {
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return filterAndMergeIPs([]netip.Addr{addr}, enableIPv6, maxProxyIPFissionIPs), nil
+// splitDNSResolver 优先使用 Mihomo 的代理节点域名 Resolver。
+// 该 Resolver 会应用 proxy-server-nameserver 和 proxy-server-nameserver-policy；
+// 未配置专用 Resolver 时回退到 DefaultResolver，再回退到系统 Resolver。
+func splitDNSResolver() resolver.Resolver {
+	if r := resolver.ProxyServerHostResolver; r != nil && r.Invalid() {
+		return r
+	}
+	if r := resolver.DefaultResolver; r != nil && r.Invalid() {
+		return r
+	}
+	return resolver.SystemResolver
+}
+
+// collectSplitDNSHosts 一次收集 ProxyIP、Server 和级联裂变涉及的所有域名。
+// ProxyIP 裂变生成的节点会继承原节点 server，因此原始节点中的 server 域名已覆盖级联所需查询。
+func collectSplitDNSHosts(proxies []map[string]any, scanCount int) []string {
+	if scanCount > len(proxies) {
+		scanCount = len(proxies)
+	}
+	if scanCount <= 0 {
+		return nil
 	}
 
-	var (
-		v4Addrs []netip.Addr
-		v6Addrs []netip.Addr
-		v4Err   error
-		v6Err   error
-		wg      sync.WaitGroup
+	seen := make(map[string]struct{}, scanCount*2)
+	hosts := make([]string, 0, scanCount*2)
+	addHost := func(host string) {
+		host = normalizeSplitHost(host)
+		if host == "" || net.ParseIP(host) != nil {
+			return
+		}
+		if _, ok := seen[host]; ok {
+			return
+		}
+		seen[host] = struct{}{}
+		hosts = append(hosts, host)
+	}
+
+	for _, mapping := range proxies[:scanCount] {
+		if config.GlobalConfig.ProxyIPSplit {
+			_, _, _, origVal := extractProxyIPOpt(mapping)
+			if origVal != "" {
+				if match := reProxyIPParam.FindStringSubmatch(origVal); len(match) == 2 {
+					for _, entry := range parseProxyIPEntries(match[1]) {
+						addHost(entry.host)
+					}
+				}
+			}
+		}
+		if config.GlobalConfig.ServerSplit {
+			server, _ := mapping["server"].(string)
+			server = strings.TrimSpace(strings.Trim(server, "[]"))
+			if !strings.EqualFold(server, "localhost") {
+				addHost(server)
+			}
+		}
+	}
+	return hosts
+}
+
+// resolveSplitDNSHosts 用同一个 Mihomo Resolver 和共享 Worker Pool 解析所有裂变域名。
+// 每个规范化域名只查询一次，成功和失败都会写入本轮结果集，避免失败后被其他节点重复请求。
+func resolveSplitDNSHosts(hosts []string) map[string][]string {
+	r := splitDNSResolver()
+	if r == nil {
+		slog.Warn("Mihomo DNS Resolver 尚未初始化，跳过域名裂变解析")
+		return make(map[string][]string)
+	}
+
+	started := time.Now()
+	resolved, success, workers := resolveSplitDNSHostsWith(
+		hosts,
+		maxSplitDNSConcurrency,
+		config.GlobalConfig.EnableIPv6,
+		func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return resolver.LookupIPWithResolver(ctx, host, r)
+		},
 	)
-	wg.Go(func() {
-		v4Addrs, v4Err = queryDoHRecord(httpClient, host, 1) // A
-	})
-	if enableIPv6 {
+
+	slog.Info("域名裂变 DNS 解析完成",
+		"唯一域名", len(resolved),
+		"成功", success,
+		"并发", workers,
+		"耗时", time.Since(started).Round(time.Millisecond))
+	return resolved
+}
+
+// resolveSplitDNSHostsWith 是共享 DNS Worker Pool 的可测试实现。
+// 输入域名会先规范化、去重；无论成功还是失败，每个域名在本轮都只查询一次。
+func resolveSplitDNSHostsWith(
+	hosts []string,
+	maxWorkers int,
+	enableIPv6 bool,
+	lookup func(context.Context, string) ([]netip.Addr, error),
+) (map[string][]string, int, int) {
+	uniqueHosts := make([]string, 0, len(hosts))
+	seen := make(map[string]struct{}, len(hosts))
+	for _, host := range hosts {
+		host = normalizeSplitHost(host)
+		if host == "" {
+			continue
+		}
+		if _, ok := seen[host]; ok {
+			continue
+		}
+		seen[host] = struct{}{}
+		uniqueHosts = append(uniqueHosts, host)
+	}
+
+	resolved := make(map[string][]string, len(uniqueHosts))
+	if len(uniqueHosts) == 0 {
+		return resolved, 0, 0
+	}
+
+	workers := min(len(uniqueHosts), max(1, maxWorkers))
+	jobs := make(chan string, len(uniqueHosts))
+	for _, host := range uniqueHosts {
+		jobs <- host
+	}
+	close(jobs)
+
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		success int
+	)
+	for range workers {
 		wg.Go(func() {
-			v6Addrs, v6Err = queryDoHRecord(httpClient, host, 28) // AAAA
+			for host := range jobs {
+				ctx, cancel := context.WithTimeout(context.Background(), splitDNSLookupTimeout)
+				var addrs []netip.Addr
+				var err error
+				if lookup == nil {
+					err = fmt.Errorf("DNS lookup function is nil")
+				} else {
+					addrs, err = lookup(ctx, host)
+				}
+				cancel()
+
+				var ips []string
+				if err == nil {
+					ips = filterAndMergeIPs(addrs, enableIPv6, max(maxProxyIPFissionIPs, maxServerSplitIPs))
+					if len(ips) > 0 {
+						mu.Lock()
+						success++
+						mu.Unlock()
+					}
+				} else {
+					slog.Debug("域名裂变 DNS 解析失败", "host", host, "error", err)
+				}
+
+				mu.Lock()
+				resolved[host] = ips // nil/空结果也缓存，当前裂变轮次不再重复查询
+				mu.Unlock()
+			}
 		})
 	}
 	wg.Wait()
-
-	all := make([]netip.Addr, 0, len(v4Addrs)+len(v6Addrs))
-	all = append(all, v4Addrs...)
-	all = append(all, v6Addrs...)
-	ips := filterAndMergeIPs(all, enableIPv6, maxProxyIPFissionIPs)
-	if len(ips) == 0 {
-		if v4Err != nil {
-			return nil, v4Err
-		}
-		if v6Err != nil {
-			return nil, v6Err
-		}
-	}
-	return ips, nil
+	return resolved, success, workers
 }
 
 func formatProxyIPTarget(ip string, entry proxyIPEntry) string {
@@ -296,7 +391,7 @@ func formatProxyIPTarget(ip string, entry proxyIPEntry) string {
 	return hostStr
 }
 
-func expandProxyIPNodes(proxies []map[string]any, scanCount int, existingKeys map[string]struct{}, keyMu *sync.Mutex) ([]map[string]any, int) {
+func expandProxyIPNodes(proxies []map[string]any, scanCount int, existingKeys map[string]struct{}, dnsResults map[string][]string) ([]map[string]any, int) {
 	type fissionCandidate struct {
 		mapping  map[string]any
 		optKey   string
@@ -307,6 +402,9 @@ func expandProxyIPNodes(proxies []map[string]any, scanCount int, existingKeys ma
 		entries  []proxyIPEntry
 	}
 
+	if scanCount > len(proxies) {
+		scanCount = len(proxies)
+	}
 	var candidates []fissionCandidate
 	for _, p := range proxies[:scanCount] {
 		optKey, fieldKey, opts, origVal := extractProxyIPOpt(p)
@@ -336,107 +434,45 @@ func expandProxyIPNodes(proxies []map[string]any, scanCount int, existingKeys ma
 		return proxies, 0
 	}
 
-	var (
-		cacheMu    sync.Mutex
-		hostLocks  sync.Map
-		ipCache    = make(map[string][]string)
-		idxAtom    atomic.Int64
-		extra      []map[string]any
-		enableIPv6 = config.GlobalConfig.EnableIPv6
-	)
-	idxAtom.Store(-1)
+	extra := make([]map[string]any, 0, len(candidates)*2)
+	for _, c := range candidates {
+		subURL, _ := c.mapping["sub_url"].(string)
+		fromLocalHistory := proxyutils.IsLocalHistorySource(subURL)
+		baseName := cleanSplitBaseName(c.mapping)
 
-	getHostLock := func(host string) *sync.Mutex {
-		v, _ := hostLocks.LoadOrStore(host, &sync.Mutex{})
-		return v.(*sync.Mutex)
-	}
-
-	resolveWithCache := func(c fissionCandidate, host string) []string {
-		mu := getHostLock(host)
-		mu.Lock()
-		defer mu.Unlock()
-
-		cacheMu.Lock()
-		ips, cached := ipCache[host]
-		cacheMu.Unlock()
-		if cached {
-			return ips
-		}
-
-		cli := CreateClient(c.mapping)
-		if cli == nil {
-			return nil
-		}
-		defer cli.Close()
-
-		dohClient := &http.Client{
-			Transport: cli.Transport,
-			Timeout:   5 * time.Second,
-		}
-		if resolved, err := resolveProxyIPOverDoH(dohClient, host, enableIPv6); err == nil && len(resolved) > 0 {
-			cacheMu.Lock()
-			ipCache[host] = resolved
-			cacheMu.Unlock()
-			slog.Debug("ProxyIP 域名解析成功", "host", host, "ipv6", enableIPv6, "ips", resolved)
-			return resolved
-		} else {
-			slog.Debug("ProxyIP 域名解析失败", "name", proxyName(c.mapping), "host", host, "error", err)
-		}
-		return nil
-	}
-
-	workers := min(len(candidates), max(1, min(config.GlobalConfig.Concurrent, 16)))
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for {
-				i := idxAtom.Add(1)
-				if i >= int64(len(candidates)) {
-					return
+		spawned := 0
+		for _, entry := range c.entries {
+			if spawned >= maxProxyIPFissionIPs {
+				break
+			}
+			ips := dnsResults[normalizeSplitHost(entry.host)]
+			for _, ip := range ips {
+				if spawned >= maxProxyIPFissionIPs {
+					break
 				}
-				c := candidates[i]
-				subURL, _ := c.mapping["sub_url"].(string)
-				fromLocalHistory := proxyutils.IsLocalHistorySource(subURL)
-				baseName := cleanSplitBaseName(c.mapping)
+				newTarget := formatProxyIPTarget(ip, entry)
+				newVal := strings.Replace(c.origVal, c.rawParam, newTarget, 1)
 
-				spawned := 0
-				for _, entry := range c.entries {
-					if spawned >= maxProxyIPFissionIPs {
-						break
-					}
-					ips := resolveWithCache(c, entry.host)
-					for _, ip := range ips {
-						if spawned >= maxProxyIPFissionIPs {
-							break
-						}
-						newTarget := formatProxyIPTarget(ip, entry)
-						newVal := strings.Replace(c.origVal, c.rawParam, newTarget, 1)
+				cloned := maps.Clone(c.mapping)
+				delete(cloned, "history_score")
+				if fromLocalHistory {
+					delete(cloned, "sub_url")
+					delete(cloned, "sub_tag")
+				}
+				newOpts := maps.Clone(c.opts)
+				newOpts[c.fieldKey] = newVal
+				cloned[c.optKey] = newOpts
+				cloned["name"] = fmt.Sprintf("%s#%s", baseName, ip)
 
-						cloned := maps.Clone(c.mapping)
-						delete(cloned, "history_score")
-						if fromLocalHistory {
-							delete(cloned, "sub_url")
-							delete(cloned, "sub_tag")
-						}
-						newOpts := maps.Clone(c.opts)
-						newOpts[c.fieldKey] = newVal
-						cloned[c.optKey] = newOpts
-						cloned["name"] = fmt.Sprintf("%s#%s", baseName, ip)
-
-						key := splitDedupKey(cloned)
-						keyMu.Lock()
-						if _, exists := existingKeys[key]; !exists {
-							existingKeys[key] = struct{}{}
-							extra = append(extra, cloned)
-							spawned++
-						}
-						keyMu.Unlock()
-					}
+				key := splitDedupKey(cloned)
+				if _, exists := existingKeys[key]; !exists {
+					existingKeys[key] = struct{}{}
+					extra = append(extra, cloned)
+					spawned++
 				}
 			}
-		})
+		}
 	}
-	wg.Wait()
 
 	if len(extra) == 0 {
 		return proxies, 0
@@ -445,18 +481,6 @@ func expandProxyIPNodes(proxies []map[string]any, scanCount int, existingKeys ma
 }
 
 // ==================== 2. Server 域名裂变（兼容 IPv4 / IPv6） ====================
-
-func resolveServerHostIPs(ctx context.Context, host string, enableIPv6 bool) ([]string, error) {
-	network := "ip4"
-	if enableIPv6 {
-		network = "ip"
-	}
-	addrs, err := net.DefaultResolver.LookupNetIP(ctx, network, host)
-	if err != nil {
-		return nil, err
-	}
-	return filterAndMergeIPs(addrs, enableIPv6, maxServerSplitIPs), nil
-}
 
 func preserveDomainMetadataOnServerSplit(cloned map[string]any, origServer string) {
 	proxyType, _ := cloned["type"].(string)
@@ -520,12 +544,15 @@ func preserveDomainMetadataOnServerSplit(cloned map[string]any, origServer strin
 	}
 }
 
-func expandServerNodes(proxies []map[string]any, scanCount int, existingKeys map[string]struct{}, keyMu *sync.Mutex) ([]map[string]any, int) {
+func expandServerNodes(proxies []map[string]any, scanCount int, existingKeys map[string]struct{}, dnsResults map[string][]string) ([]map[string]any, int) {
 	type serverCandidate struct {
 		mapping map[string]any
 		server  string
 	}
 
+	if scanCount > len(proxies) {
+		scanCount = len(proxies)
+	}
 	var candidates []serverCandidate
 	for _, p := range proxies[:scanCount] {
 		srv, _ := p["server"].(string)
@@ -544,90 +571,36 @@ func expandServerNodes(proxies []map[string]any, scanCount int, existingKeys map
 		return proxies, 0
 	}
 
-	var (
-		cacheMu    sync.Mutex
-		hostLocks  sync.Map
-		ipCache    = make(map[string][]string)
-		idxAtom    atomic.Int64
-		extra      []map[string]any
-		enableIPv6 = config.GlobalConfig.EnableIPv6
-	)
-	idxAtom.Store(-1)
-
-	getHostLock := func(host string) *sync.Mutex {
-		v, _ := hostLocks.LoadOrStore(host, &sync.Mutex{})
-		return v.(*sync.Mutex)
-	}
-
-	resolveWithCache := func(host string) []string {
-		mu := getHostLock(host)
-		mu.Lock()
-		defer mu.Unlock()
-
-		cacheMu.Lock()
-		ips, cached := ipCache[host]
-		cacheMu.Unlock()
-		if cached {
-			return ips
+	extra := make([]map[string]any, 0, len(candidates)*2)
+	for _, c := range candidates {
+		ips := dnsResults[normalizeSplitHost(c.server)]
+		if len(ips) == 0 {
+			continue
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if resolved, err := resolveServerHostIPs(ctx, host, enableIPv6); err == nil && len(resolved) > 0 {
-			cacheMu.Lock()
-			ipCache[host] = resolved
-			cacheMu.Unlock()
-			slog.Debug("Server 域名解析成功", "host", host, "ipv6", enableIPv6, "ips", resolved)
-			return resolved
-		} else if err != nil {
-			slog.Debug("Server 域名解析失败", "host", host, "error", err)
-		}
-		return nil
-	}
+		subURL, _ := c.mapping["sub_url"].(string)
+		fromLocalHistory := proxyutils.IsLocalHistorySource(subURL)
+		baseName := cleanSplitBaseName(c.mapping)
 
-	workers := min(len(candidates), max(1, min(config.GlobalConfig.Concurrent, 32)))
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for {
-				i := idxAtom.Add(1)
-				if i >= int64(len(candidates)) {
-					return
-				}
-				c := candidates[i]
-				ips := resolveWithCache(c.server)
-				if len(ips) == 0 {
-					continue
-				}
-
-				subURL, _ := c.mapping["sub_url"].(string)
-				fromLocalHistory := proxyutils.IsLocalHistorySource(subURL)
-				baseName := cleanSplitBaseName(c.mapping)
-
-				for _, ip := range ips {
-					cloned := maps.Clone(c.mapping)
-					delete(cloned, "history_score")
-					if fromLocalHistory {
-						delete(cloned, "sub_url")
-						delete(cloned, "sub_tag")
-					}
-					preserveDomainMetadataOnServerSplit(cloned, c.server)
-					// mihomo 的 server 字段对 IPv6 不带中括号
-					cloned["server"] = ip
-					cloned["name"] = fmt.Sprintf("%s#%s", baseName, ip)
-
-					key := splitDedupKey(cloned)
-					keyMu.Lock()
-					if _, exists := existingKeys[key]; !exists {
-						existingKeys[key] = struct{}{}
-						extra = append(extra, cloned)
-					}
-					keyMu.Unlock()
-				}
+		for _, ip := range ips {
+			cloned := maps.Clone(c.mapping)
+			delete(cloned, "history_score")
+			if fromLocalHistory {
+				delete(cloned, "sub_url")
+				delete(cloned, "sub_tag")
 			}
-		})
+			preserveDomainMetadataOnServerSplit(cloned, c.server)
+			// mihomo 的 server 字段对 IPv6 不带中括号。
+			cloned["server"] = ip
+			cloned["name"] = fmt.Sprintf("%s#%s", baseName, ip)
+
+			key := splitDedupKey(cloned)
+			if _, exists := existingKeys[key]; !exists {
+				existingKeys[key] = struct{}{}
+				extra = append(extra, cloned)
+			}
+		}
 	}
-	wg.Wait()
 
 	if len(extra) == 0 {
 		return proxies, 0

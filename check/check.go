@@ -337,13 +337,11 @@ func Check() ([]Result, []map[string]any, error) {
 		slog.Info("已加载历次检测可用节点", "数量", historyResultLength)
 	}
 
-	// 对带有 proxyip=<域名> 的节点保留原节点并按解析出的 IP 裂变新节点
-	CurrentStepName.Store("ProxyIP 裂变解析")
-	var fissionCount int
+	// 提前初始化 Mihomo DNS，确保 ProxyIP / Server / 级联裂变共享用户配置的 Resolver。
+	SetupMihomoDNS()
+
+	// 对带有 proxyip=<域名> 的节点保留原节点并按解析出的 IP 裂变新节点。
 	proxies = expandSplitNodes(proxies)
-	if fissionCount > 0 {
-		slog.Info("ProxyIP 裂变新增节点", "新增", fissionCount, "总数量", len(proxies))
-	}
 
 	CurrentStepName.Store("节点乱序")
 
@@ -509,8 +507,7 @@ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, []map[string]an
 
 	args = append(args, "ipv6", enableIPv6)
 
-	// 设置 mihomo 变量及注入全局自定义 DNS
-	SetupMihomoDNS()
+	// Mihomo DNS 已在裂变前初始化；这里仅向检测引擎传递自定义 DNS 开关。
 
 	hasCustomDNS := len(config.GlobalConfig.NameServer) > 0 || len(config.GlobalConfig.ProxyServerNameserver) > 0 || len(config.GlobalConfig.ProxyServerNameserverPolicy) > 0
 
