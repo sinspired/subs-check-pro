@@ -6,23 +6,29 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math/rand"
 	"net"
 	"net/netip"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/sinspired/subs-check-pro/v3/config"
 	proxyutils "github.com/sinspired/subs-check-pro/v3/proxy"
 )
 
 const (
-	maxProxyIPFissionIPs   = 8
-	maxServerSplitIPs      = 8
-	maxSplitDNSConcurrency = 256
-	splitDNSLookupTimeout  = 5 * time.Second
+	maxProxyIPFissionIPs        = 8
+	maxServerSplitIPs           = 8
+	maxSplitDNSConcurrency      = 512
+	maxSplitDNSRetryConcurrency = 256
+	splitDNSProvidersPerPass    = 2
+	splitDNSRetryProviders      = 3
+	splitDNSWorkersPerProvider  = 40
+	splitDNSLookupTimeout       = 3500 * time.Millisecond
+	splitDNSRetryTimeout        = 4500 * time.Millisecond
 )
 
 var (
@@ -54,12 +60,16 @@ func expandSplitNodes(proxies []map[string]any) []map[string]any {
 
 	// 先合并收集所有裂变 DNS 任务，再交给同一个高并发池处理。
 	// 这样 ProxyIP、Server、CrossSplit 共享 Resolver、并发预算和本轮成功/失败缓存。
-	CurrentStepName.Store("域名裂变 DNS 解析")
-	dnsHosts := collectSplitDNSHosts(proxies, origCount)
+	CurrentStepName.Store("裂变 DNS 解析")
+	proxyIPHosts, serverHosts := collectSplitDNSHostGroups(proxies, origCount)
+	dnsHosts := mergeSplitDNSHostGroups(proxyIPHosts, serverHosts)
 	dnsResults := resolveSplitDNSHosts(dnsHosts)
+	slog.Debug("裂变 DNS 分类",
+		"ProxyIP", len(proxyIPHosts), "ProxyIP成功", countResolvedSplitDNSHosts(proxyIPHosts, dnsResults),
+		"Server", len(serverHosts), "Server成功", countResolvedSplitDNSHosts(serverHosts, dnsResults))
 
 	if config.GlobalConfig.ProxyIPSplit {
-		CurrentStepName.Store("ProxyIP 裂变解析")
+		CurrentStepName.Store("ProxyIP 裂变")
 		var added int
 		proxies, added = expandProxyIPNodes(proxies, origCount, existingKeys, dnsResults)
 		if added > 0 {
@@ -68,7 +78,7 @@ func expandSplitNodes(proxies []map[string]any) []map[string]any {
 	}
 
 	if config.GlobalConfig.ServerSplit {
-		CurrentStepName.Store("Server 域名裂变解析")
+		CurrentStepName.Store("Server 裂变")
 		scanCount := origCount
 		if config.GlobalConfig.CrossSplit {
 			// 开启级联裂变时，同时扫描前面 ProxyIP 裂变出的新节点，做乘积展开。
@@ -114,7 +124,7 @@ func filterAndMergeIPs(addrs []netip.Addr, enableIPv6 bool, limit int) []string 
 	var v4List, v6List []string
 	for _, addr := range addrs {
 		addr = addr.Unmap()
-		if !addr.IsValid() || !addr.IsGlobalUnicast() ||
+		if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() ||
 			addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
 			addr.IsMulticast() || addr.IsUnspecified() || fakeIPPrefix.Contains(addr) {
 			continue
@@ -219,32 +229,18 @@ func normalizeSplitHost(host string) string {
 	return strings.ToLower(host)
 }
 
-// splitDNSResolver 优先使用 Mihomo 的代理节点域名 Resolver。
-// 该 Resolver 会应用 proxy-server-nameserver 和 proxy-server-nameserver-policy；
-// 未配置专用 Resolver 时回退到 DefaultResolver，再回退到系统 Resolver。
-func splitDNSResolver() resolver.Resolver {
-	if r := resolver.ProxyServerHostResolver; r != nil && r.Invalid() {
-		return r
-	}
-	if r := resolver.DefaultResolver; r != nil && r.Invalid() {
-		return r
-	}
-	return resolver.SystemResolver
-}
-
-// collectSplitDNSHosts 一次收集 ProxyIP、Server 和级联裂变涉及的所有域名。
+// collectSplitDNSHostGroups 一次收集 ProxyIP、Server 和级联裂变涉及的所有域名。
 // ProxyIP 裂变生成的节点会继承原节点 server，因此原始节点中的 server 域名已覆盖级联所需查询。
-func collectSplitDNSHosts(proxies []map[string]any, scanCount int) []string {
+func collectSplitDNSHostGroups(proxies []map[string]any, scanCount int) (proxyIPHosts, serverHosts []string) {
 	if scanCount > len(proxies) {
 		scanCount = len(proxies)
 	}
 	if scanCount <= 0 {
-		return nil
+		return nil, nil
 	}
-
-	seen := make(map[string]struct{}, scanCount*2)
-	hosts := make([]string, 0, scanCount*2)
-	addHost := func(host string) {
+	proxySeen := make(map[string]struct{}, scanCount)
+	serverSeen := make(map[string]struct{}, scanCount)
+	addHost := func(target *[]string, seen map[string]struct{}, host string) {
 		host = normalizeSplitHost(host)
 		if host == "" || net.ParseIP(host) != nil {
 			return
@@ -253,7 +249,7 @@ func collectSplitDNSHosts(proxies []map[string]any, scanCount int) []string {
 			return
 		}
 		seen[host] = struct{}{}
-		hosts = append(hosts, host)
+		*target = append(*target, host)
 	}
 
 	for _, mapping := range proxies[:scanCount] {
@@ -262,7 +258,7 @@ func collectSplitDNSHosts(proxies []map[string]any, scanCount int) []string {
 			if origVal != "" {
 				if match := reProxyIPParam.FindStringSubmatch(origVal); len(match) == 2 {
 					for _, entry := range parseProxyIPEntries(match[1]) {
-						addHost(entry.host)
+						addHost(&proxyIPHosts, proxySeen, entry.host)
 					}
 				}
 			}
@@ -271,48 +267,130 @@ func collectSplitDNSHosts(proxies []map[string]any, scanCount int) []string {
 			server, _ := mapping["server"].(string)
 			server = strings.TrimSpace(strings.Trim(server, "[]"))
 			if !strings.EqualFold(server, "localhost") {
-				addHost(server)
+				addHost(&serverHosts, serverSeen, server)
 			}
+		}
+	}
+	return proxyIPHosts, serverHosts
+}
+
+func mergeSplitDNSHostGroups(groups ...[]string) []string {
+	seen := make(map[string]struct{})
+	var hosts []string
+	for _, group := range groups {
+		for _, host := range group {
+			if _, exists := seen[host]; exists {
+				continue
+			}
+			seen[host] = struct{}{}
+			hosts = append(hosts, host)
 		}
 	}
 	return hosts
 }
 
-// resolveSplitDNSHosts 用同一个 Mihomo Resolver 和共享 Worker Pool 解析所有裂变域名。
-// 每个规范化域名只查询一次，成功和失败都会写入本轮结果集，避免失败后被其他节点重复请求。
+func countResolvedSplitDNSHosts(hosts []string, results map[string][]string) int {
+	count := 0
+	for _, host := range hosts {
+		if len(results[normalizeSplitHost(host)]) > 0 {
+			count++
+		}
+	}
+	return count
+}
+
+// collectSplitDNSHosts 保留统一收集入口，ProxyIP、Server 和 CrossSplit 共用去重结果。
+func collectSplitDNSHosts(proxies []map[string]any, scanCount int) []string {
+	proxyIPHosts, serverHosts := collectSplitDNSHostGroups(proxies, scanCount)
+	return mergeSplitDNSHostGroups(proxyIPHosts, serverHosts)
+}
+
+// splitDNSWorkerBudgets 按健康提供商数量控制并发：既吃满异步 IO，又不至于引发路由器/公共 DNS UDP 丢包限流。
+func splitDNSWorkerBudgets(providers int) (first, retry int) {
+	if providers <= 0 {
+		return 128, 64
+	}
+	first = min(maxSplitDNSConcurrency, max(128, providers*splitDNSWorkersPerProvider))
+	retry = min(maxSplitDNSRetryConcurrency, max(64, first/2))
+	return first, retry
+}
+
+// resolveSplitDNSHosts 使用统一 DNS Worker Pool 解析所有裂变域名。
+// 普通域名每轮并行查询多个健康提供商；失败项第二轮更换未尝试的上游并补充。
+// 命中 proxy-server-nameserver-policy 的域名始终交给 Mihomo 原生 Resolver。
 func resolveSplitDNSHosts(hosts []string) map[string][]string {
-	r := splitDNSResolver()
-	if r == nil {
+	if len(hosts) == 0 {
+		return make(map[string][]string)
+	}
+	fallbackResolver := splitDNSFallbackResolver()
+	if fallbackResolver == nil || !fallbackResolver.Invalid() {
 		slog.Warn("Mihomo DNS Resolver 尚未初始化，跳过域名裂变解析")
 		return make(map[string][]string)
 	}
 
+	defer func() {
+		Available.Store(0)
+		Progress.Store(0)
+		ProxyCount.Store(0)
+		activeSplitDNSPool.Store(nil)
+	}()
+
 	started := time.Now()
-	resolved, success, workers := resolveSplitDNSHostsWith(
+	providers, _, _ := splitDNSPoolStats()
+	firstWorkers, retryWorkers := splitDNSWorkerBudgets(providers)
+
+	onProgress := func(stepName string, done, total, available int) {
+		CurrentStepName.Store(stepName)
+		ProxyCount.Store(uint32(total))
+		Progress.Store(uint32(done))
+		Available.Store(uint32(available))
+	}
+
+	resolved, stats := resolveSplitDNSHostsWithRetryProgress(
 		hosts,
-		maxSplitDNSConcurrency,
+		firstWorkers,
+		retryWorkers,
 		config.GlobalConfig.EnableIPv6,
-		func(ctx context.Context, host string) ([]netip.Addr, error) {
-			return resolver.LookupIPWithResolver(ctx, host, r)
-		},
+		lookupSplitDNSHost,
+		lookupSplitDNSHostRetry,
+		nil,
+		onProgress,
 	)
 
-	slog.Info("域名裂变 DNS 解析完成",
-		"唯一域名", len(resolved),
-		"成功", success,
-		"并发", workers,
+	lanes, fallbacks, cooldownSkips := splitDNSPoolStats()
+	slog.Info("裂变 DNS 完成",
+		"域名", stats.total,
+		"首轮", stats.firstSuccess,
+		"补充", stats.retrySuccess,
+		"成功", stats.firstSuccess+stats.retrySuccess,
+		"失败", stats.finalFailures,
+		"上游", lanes,
+		"并发", stats.firstWorkers,
 		"耗时", time.Since(started).Round(time.Millisecond))
+	slog.Debug("裂变 DNS 调度", "待补充", stats.retryCandidates,
+		"完整Resolver", fallbacks, "熔断跳过", cooldownSkips,
+		"补充并发", stats.retryWorkers)
 	return resolved
 }
 
-// resolveSplitDNSHostsWith 是共享 DNS Worker Pool 的可测试实现。
-// 输入域名会先规范化、去重；无论成功还是失败，每个域名在本轮都只查询一次。
-func resolveSplitDNSHostsWith(
-	hosts []string,
-	maxWorkers int,
-	enableIPv6 bool,
-	lookup func(context.Context, string) ([]netip.Addr, error),
-) (map[string][]string, int, int) {
+type splitDNSBatchResult struct {
+	addrs []netip.Addr
+	err   error
+}
+
+type splitDNSResolveStats struct {
+	total           int
+	firstSuccess    int
+	retryCandidates int
+	retrySuccess    int
+	finalFailures   int
+	firstWorkers    int
+	retryWorkers    int
+}
+
+type splitDNSProgressFunc func(stepName string, done, total, available int)
+
+func uniqueSplitDNSHosts(hosts []string) []string {
 	uniqueHosts := make([]string, 0, len(hosts))
 	seen := make(map[string]struct{}, len(hosts))
 	for _, host := range hosts {
@@ -326,28 +404,54 @@ func resolveSplitDNSHostsWith(
 		seen[host] = struct{}{}
 		uniqueHosts = append(uniqueHosts, host)
 	}
+	return uniqueHosts
+}
 
-	resolved := make(map[string][]string, len(uniqueHosts))
-	if len(uniqueHosts) == 0 {
-		return resolved, 0, 0
+func runSplitDNSBatch(
+	hosts []string,
+	maxWorkers int,
+	timeout time.Duration,
+	lookup func(context.Context, string) ([]netip.Addr, error),
+) (map[string]splitDNSBatchResult, int) {
+	return runSplitDNSBatchWithProgress(hosts, maxWorkers, timeout, false, lookup, nil, "")
+}
+
+func runSplitDNSBatchWithProgress(
+	hosts []string,
+	maxWorkers int,
+	timeout time.Duration,
+	enableIPv6 bool,
+	lookup func(context.Context, string) ([]netip.Addr, error),
+	onProgress splitDNSProgressFunc,
+	stepName string,
+) (map[string]splitDNSBatchResult, int) {
+	results := make(map[string]splitDNSBatchResult, len(hosts))
+	total := len(hosts)
+	if total == 0 {
+		return results, 0
+	}
+	if onProgress != nil {
+		onProgress(stepName, 0, total, 0)
 	}
 
-	workers := min(len(uniqueHosts), max(1, maxWorkers))
-	jobs := make(chan string, len(uniqueHosts))
-	for _, host := range uniqueHosts {
+	workers := min(total, max(1, maxWorkers))
+	jobs := make(chan string, total)
+	for _, host := range hosts {
 		jobs <- host
 	}
 	close(jobs)
 
 	var (
-		mu      sync.Mutex
-		wg      sync.WaitGroup
-		success int
+		mu        sync.Mutex
+		wg        sync.WaitGroup
+		doneCount atomic.Int32
+		availCnt  atomic.Int32
 	)
+	ipLimit := max(maxProxyIPFissionIPs, maxServerSplitIPs)
 	for range workers {
 		wg.Go(func() {
 			for host := range jobs {
-				ctx, cancel := context.WithTimeout(context.Background(), splitDNSLookupTimeout)
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
 				var addrs []netip.Addr
 				var err error
 				if lookup == nil {
@@ -357,25 +461,141 @@ func resolveSplitDNSHostsWith(
 				}
 				cancel()
 
-				var ips []string
-				if err == nil {
-					ips = filterAndMergeIPs(addrs, enableIPv6, max(maxProxyIPFissionIPs, maxServerSplitIPs))
-					if len(ips) > 0 {
-						mu.Lock()
-						success++
-						mu.Unlock()
-					}
-				} else {
-					slog.Debug("域名裂变 DNS 解析失败", "host", host, "error", err)
-				}
-
 				mu.Lock()
-				resolved[host] = ips // nil/空结果也缓存，当前裂变轮次不再重复查询
+				results[host] = splitDNSBatchResult{addrs: addrs, err: err}
 				mu.Unlock()
+
+				if onProgress != nil {
+					done := int(doneCount.Add(1))
+					var avail int
+					if len(filterAndMergeIPs(addrs, enableIPv6, ipLimit)) > 0 {
+						avail = int(availCnt.Add(1))
+					} else {
+						avail = int(availCnt.Load())
+					}
+					onProgress(stepName, done, total, avail)
+				}
 			}
 		})
 	}
 	wg.Wait()
+	return results, workers
+}
+
+// randomizeSplitDNSHostOrder 每轮随机打乱域名顺序。
+// 后续由各 DNS 策略组独立的原子轮询游标均衡分配上游，兼顾随机映射与负载均衡。
+func randomizeSplitDNSHostOrder(hosts []string) {
+	if len(hosts) > 1 {
+		rand.Shuffle(len(hosts), func(i, j int) {
+			hosts[i], hosts[j] = hosts[j], hosts[i]
+		})
+	}
+}
+
+func resolveSplitDNSHostsWithRetry(
+	hosts []string,
+	maxWorkers int,
+	retryWorkers int,
+	enableIPv6 bool,
+	lookup func(context.Context, string) ([]netip.Addr, error),
+	retryLookup func(context.Context, string) ([]netip.Addr, error),
+	prepareRetry func(),
+) (map[string][]string, splitDNSResolveStats) {
+	return resolveSplitDNSHostsWithRetryProgress(
+		hosts, maxWorkers, retryWorkers, enableIPv6, lookup, retryLookup, prepareRetry, nil,
+	)
+}
+
+// resolveSplitDNSHostsWithRetryProgress 分成两轮：首轮并行查两家（含至少一家优先通道），
+// 第二轮只处理首轮没有可用 IP 的域名，并选择尚未尝试的其他上游。
+func resolveSplitDNSHostsWithRetryProgress(
+	hosts []string,
+	maxWorkers int,
+	retryWorkers int,
+	enableIPv6 bool,
+	lookup func(context.Context, string) ([]netip.Addr, error),
+	retryLookup func(context.Context, string) ([]netip.Addr, error),
+	prepareRetry func(),
+	onProgress splitDNSProgressFunc,
+) (map[string][]string, splitDNSResolveStats) {
+	uniqueHosts := uniqueSplitDNSHosts(hosts)
+	randomizeSplitDNSHostOrder(uniqueHosts)
+	resolved := make(map[string][]string, len(uniqueHosts))
+	stats := splitDNSResolveStats{total: len(uniqueHosts)}
+	if len(uniqueHosts) == 0 {
+		return resolved, stats
+	}
+
+	ipLimit := max(maxProxyIPFissionIPs, maxServerSplitIPs)
+	firstResults, firstWorkers := runSplitDNSBatchWithProgress(
+		uniqueHosts, maxWorkers, splitDNSLookupTimeout, enableIPv6, lookup, onProgress, "裂变 DNS 解析",
+	)
+	stats.firstWorkers = firstWorkers
+	retryHosts := make([]string, 0, len(uniqueHosts)/2)
+	for _, host := range uniqueHosts {
+		result := firstResults[host]
+		ips := filterAndMergeIPs(result.addrs, enableIPv6, ipLimit)
+		if len(ips) > 0 {
+			resolved[host] = ips
+			stats.firstSuccess++
+			continue
+		}
+		resolved[host] = nil
+		// 以过滤后的可用 IP 为准：即使 DNS 返回了 AAAA、私网、FakeIP 或其他
+		// 被过滤地址，也应让另一组 DNS 有机会返回可用 IP。
+		if result.err == nil || isSplitDNSRetryable(result.err) {
+			retryHosts = append(retryHosts, host)
+		}
+	}
+
+	stats.retryCandidates = len(retryHosts)
+	if len(retryHosts) > 0 {
+		randomizeSplitDNSHostOrder(retryHosts)
+		if prepareRetry != nil {
+			prepareRetry()
+		}
+		if retryLookup == nil {
+			retryLookup = lookup
+		}
+		secondResults, retryWorkerCount := runSplitDNSBatchWithProgress(
+			retryHosts, retryWorkers, splitDNSRetryTimeout, enableIPv6, retryLookup, onProgress, "裂变 DNS 补充",
+		)
+		stats.retryWorkers = retryWorkerCount
+		for _, host := range retryHosts {
+			result := secondResults[host]
+			ips := filterAndMergeIPs(result.addrs, enableIPv6, ipLimit)
+			if len(ips) > 0 {
+				resolved[host] = ips
+				stats.retrySuccess++
+			}
+		}
+	}
+	stats.finalFailures = stats.total - stats.firstSuccess - stats.retrySuccess
+	return resolved, stats
+}
+
+// resolveSplitDNSHostsWith 是单轮共享 DNS Worker Pool 的测试辅助实现。
+// 输入域名会先规范化、去重；同一轮内每个域名只查询一次。
+func resolveSplitDNSHostsWith(
+	hosts []string,
+	maxWorkers int,
+	enableIPv6 bool,
+	lookup func(context.Context, string) ([]netip.Addr, error),
+) (map[string][]string, int, int) {
+	uniqueHosts := uniqueSplitDNSHosts(hosts)
+	resolved := make(map[string][]string, len(uniqueHosts))
+	if len(uniqueHosts) == 0 {
+		return resolved, 0, 0
+	}
+	results, workers := runSplitDNSBatch(uniqueHosts, maxWorkers, splitDNSLookupTimeout, lookup)
+	success := 0
+	for _, host := range uniqueHosts {
+		ips := filterAndMergeIPs(results[host].addrs, enableIPv6, max(maxProxyIPFissionIPs, maxServerSplitIPs))
+		resolved[host] = ips
+		if len(ips) > 0 {
+			success++
+		}
+	}
 	return resolved, success, workers
 }
 
