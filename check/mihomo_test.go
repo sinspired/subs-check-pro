@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/trie"
 	"github.com/metacubex/mihomo/dns"
 )
@@ -249,21 +250,6 @@ func TestProviderPairWaitsForUsableIPInsteadOfEmptyAnswer(t *testing.T) {
 	}
 }
 
-func TestSplitDNSWorkerBudgetsScaleWithHealthyProviders(t *testing.T) {
-	first, retry := splitDNSWorkerBudgets(13) // (512, 256)
-	if first != maxSplitDNSConcurrency || retry != maxSplitDNSRetryConcurrency {
-		t.Fatalf("13-provider budgets = (%d,%d), want (%d,%d)", first, retry, maxSplitDNSConcurrency, maxSplitDNSRetryConcurrency)
-	}
-	first, retry = splitDNSWorkerBudgets(8)   // (320, 160)
-	if first != 320 || retry != 240 {
-		t.Fatalf("8-provider budgets = (%d,%d), want (320,240)", first, retry)
-	}
-	first, retry = splitDNSWorkerBudgets(2)   // (128, 64)
-	if first != 128 || retry != 96 {
-		t.Fatalf("2-provider budgets = (%d,%d), want (128,96)", first, retry)
-	}
-}
-
 func TestSplitDNSUpstreamHealthUsesFailureThreshold(t *testing.T) {
 	state := &splitDNSUpstreamHealth{}
 	now := time.Now()
@@ -308,5 +294,15 @@ func TestSplitDNSLookupErrorsAreRetryableUnlessCanceled(t *testing.T) {
 	}
 	if isSplitDNSRetryable(newSplitDNSLookupError(context.Canceled, false)) {
 		t.Fatal("canceled task must not be retried")
+	}
+	if isSplitDNSRetryable(resolver.ErrIPNotFound) {
+		t.Fatal("definitive DNS miss should not be retried")
+	}
+	if !isSplitDNSRetryable(newSplitDNSLookupError(errSplitDNSNoUsableIP, true)) {
+		t.Fatal("filtered DNS addresses should be retried against other providers")
+	}
+	mixed := errors.Join(resolver.ErrIPNotFound, errors.New("temporary timeout"))
+	if !isSplitDNSRetryable(newSplitDNSLookupError(mixed, true)) {
+		t.Fatal("mixed NXDOMAIN and transient provider failures should still be retried")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/bits"
 	"net"
 	"net/netip"
 	"net/url"
@@ -33,6 +34,7 @@ const (
 var (
 	errSplitDNSLaneUnavailable = errors.New("裂变 DNS 通道不可用")
 	errSplitDNSUpstreamCooling = errors.New("DNS 上游处于临时熔断期")
+	errSplitDNSNoUsableIP      = errors.New("DNS 响应没有可用公网地址")
 
 	// 内置候选 DNS：覆盖国内主流 DoH / UDP 与海外纯加密 DoH。
 	// 海外内置仅使用 DoH，避免在境内网络中被明文 UDP:53 污染响应误判为可用。
@@ -158,7 +160,7 @@ type splitDNSResolverPool struct {
 	providerCount     int
 	defaultNext       atomic.Uint64
 	preferredNext     atomic.Uint64
-	hostAttempts      sync.Map // map[normalized host][]provider lane index
+	hostAttempts      sync.Map // map[normalized host]uint64；超过 64 条上游时回退为 []int
 	healthStates      []*splitDNSUpstreamHealth
 	fallbacks         atomic.Uint64
 	cooldownSkips     atomic.Uint64
@@ -238,10 +240,6 @@ func isEncryptedSplitDNS(server dns.NameServer) bool {
 	default:
 		return false
 	}
-}
-
-func probeSplitDNSUpstreams(servers, bootstrap []dns.NameServer) map[string]splitDNSProbeResult {
-	return probeSplitDNSUpstreamsWithProgress(servers, bootstrap, nil)
 }
 
 // probeSplitDNSUpstreamsWithProgress 对每个不同上游只做一次轻量 A 记录探测。
@@ -582,7 +580,7 @@ func (p *splitDNSResolverPool) lookupWithFullResolver(ctx context.Context, host 
 		err = resolver.ErrIPNotFound
 	}
 	if err != nil {
-		return nil, newSplitDNSLookupError(err, !errors.Is(err, context.Canceled))
+		return nil, newSplitDNSLookupError(err, !errors.Is(err, context.Canceled) && !isDefinitiveSplitDNSMiss(err))
 	}
 	return addrs, nil
 }
@@ -603,21 +601,29 @@ func (p *splitDNSResolverPool) selectProviderIndexes(host string, retry bool) []
 	if count == 0 {
 		return nil
 	}
-	used := make(map[int]struct{}, count)
+	var usedMask uint64
+	var used map[int]struct{}
 	if previous, ok := p.hostAttempts.Load(host); ok {
-		if indexes, ok := previous.([]int); ok {
+		if count <= 64 {
+			usedMask, _ = previous.(uint64)
+		} else if indexes, ok := previous.([]int); ok {
+			used = make(map[int]struct{}, len(indexes))
 			for _, index := range indexes {
 				used[index] = struct{}{}
 			}
 		}
 	}
-	if retry && len(used) >= count {
+	usedCount := bits.OnesCount64(usedMask)
+	if count > 64 {
+		usedCount = len(used)
+	}
+	if retry && usedCount >= count {
 		return nil
 	}
 
-	target := min(splitDNSProvidersPerPass, count-len(used))
+	target := min(splitDNSProvidersPerPass, count-usedCount)
 	if retry {
-		target = min(splitDNSRetryProviders, count-len(used))
+		target = min(splitDNSRetryProviders, count-usedCount)
 	}
 	if target <= 0 {
 		return nil
@@ -625,7 +631,32 @@ func (p *splitDNSResolverPool) selectProviderIndexes(host string, retry bool) []
 
 	now := time.Now()
 	selected := make([]int, 0, target)
-	picked := make(map[int]struct{}, target)
+	var pickedMask uint64
+	var picked map[int]struct{}
+	if count > 64 {
+		picked = make(map[int]struct{}, target)
+	}
+	isUsed := func(index int) bool {
+		if count <= 64 {
+			return usedMask&(uint64(1)<<uint(index)) != 0
+		}
+		_, exists := used[index]
+		return exists
+	}
+	isPicked := func(index int) bool {
+		if count <= 64 {
+			return pickedMask&(uint64(1)<<uint(index)) != 0
+		}
+		_, exists := picked[index]
+		return exists
+	}
+	markPicked := func(index int) {
+		if count <= 64 {
+			pickedMask |= uint64(1) << uint(index)
+			return
+		}
+		picked[index] = struct{}{}
+	}
 
 	pickFrom := func(onlyPreferred, skipCooling, skipBusy bool, cursor *atomic.Uint64, limit int) {
 		if len(selected) >= limit {
@@ -634,10 +665,10 @@ func (p *splitDNSResolverPool) selectProviderIndexes(host string, retry bool) []
 		start := int((cursor.Add(1) - 1) % uint64(count))
 		for offset := 0; offset < count && len(selected) < limit; offset++ {
 			index := (start + offset) % count
-			if _, ok := used[index]; ok {
+			if isUsed(index) {
 				continue
 			}
-			if _, ok := picked[index]; ok {
+			if isPicked(index) {
 				continue
 			}
 			if onlyPreferred && (index >= len(p.preferred) || !p.preferred[index]) {
@@ -650,7 +681,7 @@ func (p *splitDNSResolverPool) selectProviderIndexes(host string, retry bool) []
 			if skipBusy && state.isBusy() {
 				continue
 			}
-			picked[index] = struct{}{}
+			markPicked(index)
 			selected = append(selected, index)
 		}
 	}
@@ -680,6 +711,15 @@ func (p *splitDNSResolverPool) selectProviderIndexes(host string, retry bool) []
 }
 
 func (p *splitDNSResolverPool) markProviderAttempted(host string, index int) {
+	if len(p.defaultLookups) <= 64 {
+		var previous uint64
+		if value, ok := p.hostAttempts.Load(host); ok {
+			previous, _ = value.(uint64)
+		}
+		p.hostAttempts.Store(host, previous|(uint64(1)<<uint(index)))
+		return
+	}
+
 	previous, _ := p.hostAttempts.Load(host)
 	indexes, _ := previous.([]int)
 	for _, existing := range indexes {
@@ -723,6 +763,7 @@ func (p *splitDNSResolverPool) lookupProviderPair(ctx context.Context, host stri
 
 	ipLimit := max(maxProxyIPFissionIPs, maxServerSplitIPs)
 	var failures []error
+	retryable := false
 	for range indexes {
 		select {
 		case result := <-results:
@@ -738,10 +779,21 @@ func (p *splitDNSResolverPool) lookupProviderPair(ctx context.Context, host stri
 				return result.addrs, nil
 			}
 			if result.err == nil {
-				result.err = resolver.ErrIPNotFound
+				if len(result.addrs) == 0 {
+					result.err = resolver.ErrIPNotFound
+				} else {
+					// 有 DNS 地址但全部是 IPv6（当前禁用）、私网或 FakeIP，
+					// 仍应给其他上游机会返回可用公网地址。
+					result.err = errSplitDNSNoUsableIP
+				}
 			}
 			if result.err != nil {
 				failures = append(failures, result.err)
+				// 明确的 NXDOMAIN / 无可用 IP 不值得继续询问更多上游；
+				// 临时故障、超时、冷却或不可用通道仍允许补充轮尝试其他上游。
+				if !isDefinitiveSplitDNSMiss(result.err) {
+					retryable = true
+				}
 			}
 		case <-ctx.Done():
 			return nil, newSplitDNSLookupError(ctx.Err(), errors.Is(ctx.Err(), context.DeadlineExceeded))
@@ -750,7 +802,7 @@ func (p *splitDNSResolverPool) lookupProviderPair(ctx context.Context, host stri
 	if len(failures) == 0 {
 		failures = append(failures, errors.New("没有 DNS 上游返回可用 IP"))
 	}
-	return nil, newSplitDNSLookupError(errors.Join(failures...), true)
+	return nil, newSplitDNSLookupError(errors.Join(failures...), retryable)
 }
 
 type splitDNSLookupError struct {
@@ -768,15 +820,30 @@ func newSplitDNSLookupError(err error, retryable bool) error {
 	return &splitDNSLookupError{cause: err, retryable: retryable}
 }
 
+// isDefinitiveSplitDNSMiss 判断 DNS 已明确确认不存在可用记录的结果。
+// 这类失败无需再轮询更多公共上游；网络超时、SERVFAIL 等仍应补充重试。
+func isDefinitiveSplitDNSMiss(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, resolver.ErrIPNotFound) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
+}
+
 func isSplitDNSRetryable(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
 	var lookupErr *splitDNSLookupError
 	if errors.As(err, &lookupErr) {
+		// 生产 Resolver 会基于所有并发上游的结果汇总 retryable，
+		// 即使 errors.Join 同时包含 NXDOMAIN 和临时错误，也应尊重该汇总结论。
 		return lookupErr.retryable
 	}
-	return true
+	return !isDefinitiveSplitDNSMiss(err)
 }
 
 func (p *splitDNSResolverPool) buildLookups(

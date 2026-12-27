@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -213,6 +214,57 @@ func calcSpeedConcurrency(proxyCount int) int {
 	return c
 }
 
+const (
+	largeNodeThreshold    = 100_000
+	largeShuffleChunkSize = 32_768
+)
+
+// shuffleProxyNodes 对超大节点集采用全局随机打散 + 小块智能乱序。
+// 原 SmartShuffleByServer 会为整个列表建立 serverMeta 和 lastPos 大 map，
+// 并在每个相邻冲突处向前扫描 ScanLimit 个候选；百万节点时这会造成很高的
+// 临时内存和数千万至上亿次相似度比较。分块可将额外内存限制在一个小块内，
+// 同时保留每块内的相似节点避让能力。
+func shuffleProxyNodes(items []map[string]any, cfg proxyutils.ShuffleConfig) proxyutils.ShuffleConfig {
+	if len(items) <= largeNodeThreshold {
+		proxyutils.SmartShuffleByServer(items, cfg)
+		return cfg
+	}
+
+	// 先对全量数据做一次全局乱序，避免分块边界保留原订阅顺序。
+	rand.Shuffle(len(items), func(i, j int) {
+		items[i], items[j] = items[j], items[i]
+	})
+
+	// 超大列表不再追求按总节点数线性增长的间距（百万节点下通常不可实现），
+	// 而是在每个块内使用有界搜索，避免扫描开销随总节点数失控。
+	cfg.Passes = 1
+	cfg.ScanLimit = 32
+	cfg.MinSpacing = 32
+	slog.Info("大规模节点采用分块乱序", "节点", len(items), "分块大小", largeShuffleChunkSize, "最小间距", cfg.MinSpacing, "搜索范围", cfg.ScanLimit)
+	for start := 0; start < len(items); start += largeShuffleChunkSize {
+		end := min(start+largeShuffleChunkSize, len(items))
+		proxyutils.SmartShuffleByServer(items[start:end], cfg)
+	}
+	return cfg
+}
+
+func logLargeNodeMemory(stage string, nodeCount int) {
+	if nodeCount < largeNodeThreshold {
+		return
+	}
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	slog.Info("大规模节点内存",
+		"阶段", stage,
+		"节点数", nodeCount,
+		"Go堆分配MB", stats.HeapAlloc>>20,
+		"Go堆占用MB", stats.HeapInuse>>20,
+		"Go运行时SysMB", stats.Sys>>20,
+		"堆对象数", stats.HeapObjects,
+		"GC次数", stats.NumGC,
+	)
+}
+
 // NewProxyChecker 创建新的检测器实例
 func NewProxyChecker(proxyCount int) *ProxyChecker {
 	threadCount := min(proxyCount, config.GlobalConfig.Concurrent)
@@ -280,7 +332,7 @@ func NewProxyChecker(proxyCount int) *ProxyChecker {
 		knownSubTags: proxyutils.SnapshotSubTags(),
 		apiAudit:     newAPISourceAudit(),
 
-		historyChan: make(chan map[string]any, proxyCount), // 缓冲设为最大值防止阻塞
+		historyChan: make(chan map[string]any, min(proxyCount, 4096)), // 独立收集协程会持续消费，无需按总节点数预分配缓冲
 		HistoryPool: make([]map[string]any, 0),
 	}
 }
@@ -324,6 +376,7 @@ func Check() ([]Result, []map[string]any, error) {
 	proxyutils.ClearCache()
 
 	debug.FreeOSMemory()
+	logLargeNodeMemory("订阅去重后", len(proxies))
 
 	Available.Store(0)
 	Progress.Store(0)
@@ -341,9 +394,18 @@ func Check() ([]Result, []map[string]any, error) {
 	SetupMihomoDNS()
 
 	// 对带有 proxyip=<域名> 的节点保留原节点并按解析出的 IP 裂变新节点。
+	expandStarted := time.Now()
 	proxies = expandSplitNodes(proxies)
+	if len(proxies) >= largeNodeThreshold {
+		slog.Info("节点裂变处理完成", "数量", len(proxies), "耗时", time.Since(expandStarted).Round(time.Millisecond))
+		// expandSplitNodes 已返回，DNS 结果 map 和裂变去重索引不再被引用。
+		// 在乱序阶段开始前回收，避免 DNS 裂变临时数据占用后续阶段的内存预算。
+		debug.FreeOSMemory()
+	}
+	logLargeNodeMemory("域名裂变后", len(proxies))
 
 	CurrentStepName.Store("节点乱序")
+	shuffleStarted := time.Now()
 
 	// 假设有 15 个相似的 IP/域名
 	calcMinSpacing := max(config.GlobalConfig.Concurrent*5, len(proxies)/15)
@@ -364,15 +426,17 @@ func Check() ([]Result, []map[string]any, error) {
 
 	if len(proxies) > headSize && headSize > 0 {
 		tail := proxies[headSize:]
-		proxyutils.SmartShuffleByServer(tail, cfg)
+		cfg = shuffleProxyNodes(tail, cfg)
 		// 动态输出到终端日志
 		slog.Info(fmt.Sprintf("节点乱序, 相同 CIDR %s 或 %s 最小间距: %d", cidr, domainLevel, cfg.MinSpacing))
 		slog.Info("上次成功节点未乱序", "count", headSize)
 	} else {
-		proxyutils.SmartShuffleByServer(proxies, cfg)
+		cfg = shuffleProxyNodes(proxies, cfg)
 		// 动态输出到终端日志
 		slog.Info(fmt.Sprintf("节点乱序, 相同 CIDR %s 或 %s 最小间距: %d", cidr, domainLevel, cfg.MinSpacing))
 	}
+	slog.Info("节点乱序完成", "数量", len(proxies), "耗时", time.Since(shuffleStarted).Round(time.Millisecond))
+	logLargeNodeMemory("节点乱序后", len(proxies))
 
 	CurrentStepName.Store("获取订阅完成")
 	if len(proxies) == 0 {

@@ -817,7 +817,7 @@ func TestCheckXRejectsOffSiteRedirect(t *testing.T) {
 		if req.URL.Host != "x.com" {
 			t.Fatalf("off-site redirect must not be followed: %s", req.URL)
 		}
-		resp := mockResponse(req, http.StatusMovedPermanently, "", nil)
+		resp := mockResponse(req, http.StatusMovedPermanently, "")
 		resp.Header.Set("Location", "https://example.org/")
 		return resp, nil
 	})}

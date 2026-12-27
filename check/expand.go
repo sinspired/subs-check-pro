@@ -4,12 +4,15 @@ package check
 import (
 	"context"
 	"fmt"
+	"hash/maphash"
 	"log/slog"
 	"maps"
 	"math/rand"
 	"net"
 	"net/netip"
 	"regexp"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,27 +56,66 @@ func expandSplitNodes(proxies []map[string]any) []map[string]any {
 	}
 
 	origCount := len(proxies)
-	existingKeys := make(map[string]struct{}, origCount*2)
-	for _, p := range proxies {
-		existingKeys[splitDedupKey(p)] = struct{}{}
-	}
 
 	// 先合并收集所有裂变 DNS 任务，再交给同一个高并发池处理。
 	// 这样 ProxyIP、Server、CrossSplit 共享 Resolver、并发预算和本轮成功/失败缓存。
 	CurrentStepName.Store("裂变 DNS 解析")
 	proxyIPHosts, serverHosts := collectSplitDNSHostGroups(proxies, origCount)
-	dnsHosts := mergeSplitDNSHostGroups(proxyIPHosts, serverHosts)
+	// 两组分别去重后直接合并；最终去重由解析入口统一完成，避免再额外建立一份
+	// 与域名总量等大的 merge map。
+	dnsHosts := make([]string, 0, len(proxyIPHosts)+len(serverHosts))
+	dnsHosts = append(dnsHosts, proxyIPHosts...)
+	dnsHosts = append(dnsHosts, serverHosts...)
 	dnsResults := resolveSplitDNSHosts(dnsHosts)
 	slog.Debug("裂变 DNS 分类",
 		"ProxyIP", len(proxyIPHosts), "ProxyIP成功", countResolvedSplitDNSHosts(proxyIPHosts, dnsResults),
 		"Server", len(serverHosts), "Server成功", countResolvedSplitDNSHosts(serverHosts, dnsResults))
 
+	// 解析结束后不再需要分类域名切片，尽早断开对字符串数组的引用。
+	dnsHosts = nil
+	proxyIPHosts = nil
+	serverHosts = nil
+
+	// DNS Worker、首轮/补充轮结果切片和任务队列都已随解析函数返回而失去引用。
+	// 在创建百万级节点去重索引前主动回收，避免 DNS 阶段的临时堆对象与裂变索引叠加。
+	// dnsResults 仍然保留，因为后续 ProxyIP / Server 裂变还需要使用它。
+	if origCount >= largeNodeThreshold {
+		debug.FreeOSMemory()
+		logLargeNodeMemory("DNS 解析后回收临时内存", origCount)
+	}
+
+	// DNS 阶段可能持续较长时间。百万节点的去重索引不应在这段时间常驻内存；
+	// 只有确实解析到可用 IP 时，才在裂变前构建一次，并由两种裂变共享。
+	var deduper *splitNodeDeduper
+	dedupStarted := time.Now()
+	for _, ips := range dnsResults {
+		if len(ips) > 0 {
+			deduper = newSplitNodeDeduper(origCount)
+			for _, p := range proxies {
+				deduper.Add(p)
+			}
+			break
+		}
+	}
+	if deduper == nil {
+		return proxies
+	}
+	if origCount >= largeNodeThreshold {
+		slog.Info("裂变去重索引完成", "节点", origCount, "耗时", time.Since(dedupStarted).Round(time.Millisecond))
+		logLargeNodeMemory("裂变去重索引后", origCount)
+	}
+
 	if config.GlobalConfig.ProxyIPSplit {
 		CurrentStepName.Store("ProxyIP 裂变")
+		phaseStarted := time.Now()
 		var added int
-		proxies, added = expandProxyIPNodes(proxies, origCount, existingKeys, dnsResults)
+		proxies, added = expandProxyIPNodes(proxies, origCount, deduper, dnsResults)
 		if added > 0 {
 			slog.Info("ProxyIP 裂变新增节点", "新增", added, "总数量", len(proxies))
+		}
+		if origCount >= largeNodeThreshold {
+			slog.Info("ProxyIP 域名裂变处理完成", "扫描节点", origCount, "新增", added, "耗时", time.Since(phaseStarted).Round(time.Millisecond))
+			logLargeNodeMemory("ProxyIP 裂变后", len(proxies))
 		}
 	}
 
@@ -84,20 +126,63 @@ func expandSplitNodes(proxies []map[string]any) []map[string]any {
 			// 开启级联裂变时，同时扫描前面 ProxyIP 裂变出的新节点，做乘积展开。
 			scanCount = len(proxies)
 		}
+		phaseStarted := time.Now()
 		var added int
-		proxies, added = expandServerNodes(proxies, scanCount, existingKeys, dnsResults)
+		proxies, added = expandServerNodes(proxies, scanCount, deduper, dnsResults)
 		if added > 0 {
 			slog.Info("Server 域名裂变新增节点", "新增", added, "总数量", len(proxies))
+		}
+		if origCount >= largeNodeThreshold {
+			slog.Info("Server 域名裂变处理完成", "扫描节点", scanCount, "新增", added, "耗时", time.Since(phaseStarted).Round(time.Millisecond))
+			logLargeNodeMemory("Server 裂变后", len(proxies))
 		}
 	}
 
 	return proxies
 }
 
-func splitDedupKey(mapping map[string]any) string {
+type splitDedupFields struct {
+	typ, server, port, credential string
+	network, servername, sni      string
+	proxyIP                       string
+}
+
+func splitDedupPort(value any) string {
+	switch port := value.(type) {
+	case string:
+		return port
+	case int:
+		return strconv.Itoa(port)
+	case int8:
+		return strconv.FormatInt(int64(port), 10)
+	case int16:
+		return strconv.FormatInt(int64(port), 10)
+	case int32:
+		return strconv.FormatInt(int64(port), 10)
+	case int64:
+		return strconv.FormatInt(port, 10)
+	case uint:
+		return strconv.FormatUint(uint64(port), 10)
+	case uint8:
+		return strconv.FormatUint(uint64(port), 10)
+	case uint16:
+		return strconv.FormatUint(uint64(port), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(port), 10)
+	case uint64:
+		return strconv.FormatUint(port, 10)
+	case float32:
+		return strconv.FormatFloat(float64(port), 'f', -1, 32)
+	case float64:
+		return strconv.FormatFloat(port, 'f', -1, 64)
+	default:
+		return fmt.Sprint(value)
+	}
+}
+
+func splitDedupParts(mapping map[string]any) splitDedupFields {
 	t, _ := mapping["type"].(string)
 	s, _ := mapping["server"].(string)
-	p := fmt.Sprint(mapping["port"])
 	u, _ := mapping["uuid"].(string)
 	if u == "" {
 		u, _ = mapping["password"].(string)
@@ -105,8 +190,75 @@ func splitDedupKey(mapping map[string]any) string {
 	netType, _ := mapping["network"].(string)
 	sn, _ := mapping["servername"].(string)
 	sni, _ := mapping["sni"].(string)
-	_, _, _, val := extractProxyIPOpt(mapping)
-	return t + "|" + s + "|" + p + "|" + u + "|" + netType + "|" + sn + "|" + sni + "|" + val
+	_, _, _, proxyIP := extractProxyIPOpt(mapping)
+	return splitDedupFields{
+		typ: t, server: s, port: splitDedupPort(mapping["port"]), credential: u,
+		network: netType, servername: sn, sni: sni, proxyIP: proxyIP,
+	}
+}
+
+func splitDedupKey(mapping map[string]any) string {
+	f := splitDedupParts(mapping)
+	return f.typ + "|" + f.server + "|" + f.port + "|" + f.credential + "|" +
+		f.network + "|" + f.servername + "|" + f.sni + "|" + f.proxyIP
+}
+
+// splitNodeDeduper 使用 64 位指纹建立紧凑索引。指纹冲突时再比较原始字段，
+// 因此不会因为哈希碰撞误删节点；正常情况下无需为每个节点额外分配长字符串键。
+type splitNodeDeduper struct {
+	seed       maphash.Seed
+	primary    map[uint64]map[string]any
+	collisions map[uint64][]map[string]any
+}
+
+func newSplitNodeDeduper(capacity int) *splitNodeDeduper {
+	if capacity < 0 {
+		capacity = 0
+	}
+	return &splitNodeDeduper{
+		seed:    maphash.MakeSeed(),
+		primary: make(map[uint64]map[string]any, capacity),
+	}
+}
+
+func (d *splitNodeDeduper) fingerprint(mapping map[string]any) uint64 {
+	f := splitDedupParts(mapping)
+	var h maphash.Hash
+	h.SetSeed(d.seed)
+	for _, value := range [...]string{
+		f.typ, f.server, f.port, f.credential,
+		f.network, f.servername, f.sni, f.proxyIP,
+	} {
+		h.WriteString(value)
+		h.WriteByte(0xff)
+	}
+	return h.Sum64()
+}
+
+func splitDedupEqual(a, b map[string]any) bool {
+	return splitDedupParts(a) == splitDedupParts(b)
+}
+
+// Add 返回 true 表示该节点此前未出现，false 表示存在完全相同的节点。
+func (d *splitNodeDeduper) Add(mapping map[string]any) bool {
+	fingerprint := d.fingerprint(mapping)
+	if previous, exists := d.primary[fingerprint]; !exists {
+		d.primary[fingerprint] = mapping
+		return true
+	} else if splitDedupEqual(previous, mapping) {
+		return false
+	}
+
+	for _, previous := range d.collisions[fingerprint] {
+		if splitDedupEqual(previous, mapping) {
+			return false
+		}
+	}
+	if d.collisions == nil {
+		d.collisions = make(map[uint64][]map[string]any)
+	}
+	d.collisions[fingerprint] = append(d.collisions[fingerprint], mapping)
+	return true
 }
 
 func cleanSplitBaseName(mapping map[string]any) string {
@@ -162,20 +314,26 @@ func extractProxyIPOpt(mapping map[string]any) (optKey, fieldKey string, opts ma
 	if mapping == nil {
 		return "", "", nil, ""
 	}
-	candidates := []struct {
-		opt   string
-		field string
-	}{
-		{"xhttp-opts", "path"},
-		{"ws-opts", "path"},
-		{"h2-opts", "path"},
-		{"grpc-opts", "grpc-service-name"},
+	// 该函数也参与百万节点去重指纹计算，直接检查固定字段，避免每次调用
+	// 都构造候选切片。
+	if m, ok := mapping["xhttp-opts"].(map[string]any); ok {
+		if v, ok := m["path"].(string); ok && v != "" && reProxyIPParam.MatchString(v) {
+			return "xhttp-opts", "path", m, v
+		}
 	}
-	for _, c := range candidates {
-		if m, ok := mapping[c.opt].(map[string]any); ok {
-			if v, ok := m[c.field].(string); ok && v != "" && reProxyIPParam.MatchString(v) {
-				return c.opt, c.field, m, v
-			}
+	if m, ok := mapping["ws-opts"].(map[string]any); ok {
+		if v, ok := m["path"].(string); ok && v != "" && reProxyIPParam.MatchString(v) {
+			return "ws-opts", "path", m, v
+		}
+	}
+	if m, ok := mapping["h2-opts"].(map[string]any); ok {
+		if v, ok := m["path"].(string); ok && v != "" && reProxyIPParam.MatchString(v) {
+			return "h2-opts", "path", m, v
+		}
+	}
+	if m, ok := mapping["grpc-opts"].(map[string]any); ok {
+		if v, ok := m["grpc-service-name"].(string); ok && v != "" && reProxyIPParam.MatchString(v) {
+			return "grpc-opts", "grpc-service-name", m, v
 		}
 	}
 	return "", "", nil, ""
@@ -238,8 +396,16 @@ func collectSplitDNSHostGroups(proxies []map[string]any, scanCount int) (proxyIP
 	if scanCount <= 0 {
 		return nil, nil
 	}
-	proxySeen := make(map[string]struct{}, scanCount)
-	serverSeen := make(map[string]struct{}, scanCount)
+	// 唯一域名通常只占节点总量的一小部分。按节点数全量预留会在百万节点时
+	// 为两个 map 白白分配百万级桶；使用较小初始容量，必要时再自然扩容。
+	seenHint := min(scanCount, min(65536, max(64, scanCount/16)))
+	var proxySeen, serverSeen map[string]struct{}
+	if config.GlobalConfig.ProxyIPSplit {
+		proxySeen = make(map[string]struct{}, seenHint)
+	}
+	if config.GlobalConfig.ServerSplit {
+		serverSeen = make(map[string]struct{}, seenHint)
+	}
 	addHost := func(target *[]string, seen map[string]struct{}, host string) {
 		host = normalizeSplitHost(host)
 		if host == "" || net.ParseIP(host) != nil {
@@ -299,12 +465,6 @@ func countResolvedSplitDNSHosts(hosts []string, results map[string][]string) int
 	return count
 }
 
-// collectSplitDNSHosts 保留统一收集入口，ProxyIP、Server 和 CrossSplit 共用去重结果。
-func collectSplitDNSHosts(proxies []map[string]any, scanCount int) []string {
-	proxyIPHosts, serverHosts := collectSplitDNSHostGroups(proxies, scanCount)
-	return mergeSplitDNSHostGroups(proxyIPHosts, serverHosts)
-}
-
 // splitDNSWorkerBudgets 按健康提供商数量控制并发：既吃满异步 IO，又不至于引发路由器/公共 DNS UDP 丢包限流。
 func splitDNSWorkerBudgets(providers int) (first, retry int) {
 	if providers <= 0 {
@@ -361,11 +521,15 @@ func resolveSplitDNSHosts(hosts []string) map[string][]string {
 	slog.Info("裂变 DNS 完成",
 		"域名", stats.total,
 		"首轮", stats.firstSuccess,
+		"确定无记录", stats.definitiveMisses,
 		"补充", stats.retrySuccess,
+		"待补充", stats.retryCandidates,
 		"成功", stats.firstSuccess+stats.retrySuccess,
 		"失败", stats.finalFailures,
 		"上游", lanes,
 		"并发", stats.firstWorkers,
+		"首轮耗时", stats.firstDuration.Round(time.Millisecond),
+		"补充耗时", stats.retryDuration.Round(time.Millisecond),
 		"耗时", time.Since(started).Round(time.Millisecond))
 	slog.Debug("裂变 DNS 调度", "待补充", stats.retryCandidates,
 		"完整Resolver", fallbacks, "熔断跳过", cooldownSkips,
@@ -374,18 +538,21 @@ func resolveSplitDNSHosts(hosts []string) map[string][]string {
 }
 
 type splitDNSBatchResult struct {
-	addrs []netip.Addr
-	err   error
+	ips []string
+	err error
 }
 
 type splitDNSResolveStats struct {
-	total           int
-	firstSuccess    int
-	retryCandidates int
-	retrySuccess    int
-	finalFailures   int
-	firstWorkers    int
-	retryWorkers    int
+	total            int
+	firstSuccess     int
+	definitiveMisses int
+	retryCandidates  int
+	retrySuccess     int
+	finalFailures    int
+	firstWorkers     int
+	retryWorkers     int
+	firstDuration    time.Duration
+	retryDuration    time.Duration
 }
 
 type splitDNSProgressFunc func(stepName string, done, total, available int)
@@ -412,7 +579,7 @@ func runSplitDNSBatch(
 	maxWorkers int,
 	timeout time.Duration,
 	lookup func(context.Context, string) ([]netip.Addr, error),
-) (map[string]splitDNSBatchResult, int) {
+) ([]splitDNSBatchResult, int) {
 	return runSplitDNSBatchWithProgress(hosts, maxWorkers, timeout, false, lookup, nil, "")
 }
 
@@ -424,9 +591,9 @@ func runSplitDNSBatchWithProgress(
 	lookup func(context.Context, string) ([]netip.Addr, error),
 	onProgress splitDNSProgressFunc,
 	stepName string,
-) (map[string]splitDNSBatchResult, int) {
-	results := make(map[string]splitDNSBatchResult, len(hosts))
+) ([]splitDNSBatchResult, int) {
 	total := len(hosts)
+	results := make([]splitDNSBatchResult, total)
 	if total == 0 {
 		return results, 0
 	}
@@ -435,14 +602,9 @@ func runSplitDNSBatchWithProgress(
 	}
 
 	workers := min(total, max(1, maxWorkers))
-	jobs := make(chan string, total)
-	for _, host := range hosts {
-		jobs <- host
-	}
-	close(jobs)
-
+	// 仅缓冲少量索引，不按域名总数建立一个同容量的字符串队列。
+	jobs := make(chan int, min(total, workers*2))
 	var (
-		mu        sync.Mutex
 		wg        sync.WaitGroup
 		doneCount atomic.Int32
 		availCnt  atomic.Int32
@@ -450,7 +612,8 @@ func runSplitDNSBatchWithProgress(
 	ipLimit := max(maxProxyIPFissionIPs, maxServerSplitIPs)
 	for range workers {
 		wg.Go(func() {
-			for host := range jobs {
+			for index := range jobs {
+				host := hosts[index]
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
 				var addrs []netip.Addr
 				var err error
@@ -461,14 +624,15 @@ func runSplitDNSBatchWithProgress(
 				}
 				cancel()
 
-				mu.Lock()
-				results[host] = splitDNSBatchResult{addrs: addrs, err: err}
-				mu.Unlock()
+				// 每个索引只由一个 worker 写入，不需要结果 map 和互斥锁。
+				// 地址过滤只做一次，后续进度统计和裂变直接复用字符串结果。
+				ips := filterAndMergeIPs(addrs, enableIPv6, ipLimit)
+				results[index] = splitDNSBatchResult{ips: ips, err: err}
 
 				if onProgress != nil {
 					done := int(doneCount.Add(1))
 					var avail int
-					if len(filterAndMergeIPs(addrs, enableIPv6, ipLimit)) > 0 {
+					if len(ips) > 0 {
 						avail = int(availCnt.Add(1))
 					} else {
 						avail = int(availCnt.Load())
@@ -478,6 +642,12 @@ func runSplitDNSBatchWithProgress(
 			}
 		})
 	}
+	go func() {
+		defer close(jobs)
+		for index := range hosts {
+			jobs <- index
+		}
+	}()
 	wg.Wait()
 	return results, workers
 }
@@ -520,33 +690,40 @@ func resolveSplitDNSHostsWithRetryProgress(
 ) (map[string][]string, splitDNSResolveStats) {
 	uniqueHosts := uniqueSplitDNSHosts(hosts)
 	randomizeSplitDNSHostOrder(uniqueHosts)
-	resolved := make(map[string][]string, len(uniqueHosts))
+	resolved := make(map[string][]string, min(len(uniqueHosts), 4096))
 	stats := splitDNSResolveStats{total: len(uniqueHosts)}
 	if len(uniqueHosts) == 0 {
 		return resolved, stats
 	}
 
-	ipLimit := max(maxProxyIPFissionIPs, maxServerSplitIPs)
+	firstStarted := time.Now()
 	firstResults, firstWorkers := runSplitDNSBatchWithProgress(
 		uniqueHosts, maxWorkers, splitDNSLookupTimeout, enableIPv6, lookup, onProgress, "裂变 DNS 解析",
 	)
+	stats.firstDuration = time.Since(firstStarted)
 	stats.firstWorkers = firstWorkers
-	retryHosts := make([]string, 0, len(uniqueHosts)/2)
-	for _, host := range uniqueHosts {
-		result := firstResults[host]
-		ips := filterAndMergeIPs(result.addrs, enableIPv6, ipLimit)
+	// 多数明确 NXDOMAIN 不再进入补充轮；先给小型缓冲，确有大量临时故障时再扩容。
+	retryHosts := make([]string, 0, min(len(uniqueHosts), 2048))
+	for index, host := range uniqueHosts {
+		result := firstResults[index]
+		ips := result.ips
 		if len(ips) > 0 {
 			resolved[host] = ips
 			stats.firstSuccess++
 			continue
 		}
-		resolved[host] = nil
+		// 失败域名不写入结果 map：map 中不存在与值为 nil 在裂变阶段语义相同，
+		// 且失败项通常占绝大多数，省去大量无意义的 map entry。
 		// 以过滤后的可用 IP 为准：即使 DNS 返回了 AAAA、私网、FakeIP 或其他
 		// 被过滤地址，也应让另一组 DNS 有机会返回可用 IP。
 		if result.err == nil || isSplitDNSRetryable(result.err) {
 			retryHosts = append(retryHosts, host)
+		} else if isDefinitiveSplitDNSMiss(result.err) {
+			stats.definitiveMisses++
 		}
 	}
+	// 第一轮结果已转换为 IP 字符串或确认失败，尽早释放原始 DNS 响应切片。
+	firstResults = nil
 
 	stats.retryCandidates = len(retryHosts)
 	if len(retryHosts) > 0 {
@@ -557,18 +734,21 @@ func resolveSplitDNSHostsWithRetryProgress(
 		if retryLookup == nil {
 			retryLookup = lookup
 		}
+		retryStarted := time.Now()
 		secondResults, retryWorkerCount := runSplitDNSBatchWithProgress(
 			retryHosts, retryWorkers, splitDNSRetryTimeout, enableIPv6, retryLookup, onProgress, "裂变 DNS 补充",
 		)
+		stats.retryDuration = time.Since(retryStarted)
 		stats.retryWorkers = retryWorkerCount
-		for _, host := range retryHosts {
-			result := secondResults[host]
-			ips := filterAndMergeIPs(result.addrs, enableIPv6, ipLimit)
+		for index, host := range retryHosts {
+			result := secondResults[index]
+			ips := result.ips
 			if len(ips) > 0 {
 				resolved[host] = ips
 				stats.retrySuccess++
 			}
 		}
+		secondResults = nil
 	}
 	stats.finalFailures = stats.total - stats.firstSuccess - stats.retrySuccess
 	return resolved, stats
@@ -589,8 +769,8 @@ func resolveSplitDNSHostsWith(
 	}
 	results, workers := runSplitDNSBatch(uniqueHosts, maxWorkers, splitDNSLookupTimeout, lookup)
 	success := 0
-	for _, host := range uniqueHosts {
-		ips := filterAndMergeIPs(results[host].addrs, enableIPv6, max(maxProxyIPFissionIPs, maxServerSplitIPs))
+	for index, host := range uniqueHosts {
+		ips := results[index].ips
 		resolved[host] = ips
 		if len(ips) > 0 {
 			success++
@@ -611,82 +791,58 @@ func formatProxyIPTarget(ip string, entry proxyIPEntry) string {
 	return hostStr
 }
 
-func expandProxyIPNodes(proxies []map[string]any, scanCount int, existingKeys map[string]struct{}, dnsResults map[string][]string) ([]map[string]any, int) {
-	type fissionCandidate struct {
-		mapping  map[string]any
-		optKey   string
-		fieldKey string
-		opts     map[string]any
-		origVal  string
-		rawParam string
-		entries  []proxyIPEntry
-	}
-
+func expandProxyIPNodes(proxies []map[string]any, scanCount int, deduper *splitNodeDeduper, dnsResults map[string][]string) ([]map[string]any, int) {
 	if scanCount > len(proxies) {
 		scanCount = len(proxies)
 	}
-	var candidates []fissionCandidate
-	for _, p := range proxies[:scanCount] {
-		optKey, fieldKey, opts, origVal := extractProxyIPOpt(p)
-		if optKey == "" {
-			continue
-		}
-		m := reProxyIPParam.FindStringSubmatch(origVal)
-		if len(m) != 2 {
-			continue
-		}
-		entries := parseProxyIPEntries(m[1])
-		if len(entries) == 0 {
-			continue
-		}
-		candidates = append(candidates, fissionCandidate{
-			mapping:  p,
-			optKey:   optKey,
-			fieldKey: fieldKey,
-			opts:     opts,
-			origVal:  origVal,
-			rawParam: m[1],
-			entries:  entries,
-		})
-	}
-
-	if len(candidates) == 0 {
+	if scanCount <= 0 {
 		return proxies, 0
 	}
 
-	extra := make([]map[string]any, 0, len(candidates)*2)
-	for _, c := range candidates {
-		subURL, _ := c.mapping["sub_url"].(string)
-		fromLocalHistory := proxyutils.IsLocalHistorySource(subURL)
-		baseName := cleanSplitBaseName(c.mapping)
+	// 直接扫描并展开，不再先为所有候选节点构造中间切片；大订阅通常只有
+	// 极少数节点包含 ProxyIP 域名参数，避免中间候选结构随节点总量增长。
+	var extra []map[string]any
+	for _, mapping := range proxies[:scanCount] {
+		optKey, fieldKey, opts, origVal := extractProxyIPOpt(mapping)
+		if optKey == "" {
+			continue
+		}
+		match := reProxyIPParam.FindStringSubmatch(origVal)
+		if len(match) != 2 {
+			continue
+		}
+		entries := parseProxyIPEntries(match[1])
+		if len(entries) == 0 {
+			continue
+		}
 
+		subURL, _ := mapping["sub_url"].(string)
+		fromLocalHistory := proxyutils.IsLocalHistorySource(subURL)
+		baseName := cleanSplitBaseName(mapping)
 		spawned := 0
-		for _, entry := range c.entries {
+		for _, entry := range entries {
 			if spawned >= maxProxyIPFissionIPs {
 				break
 			}
-			ips := dnsResults[normalizeSplitHost(entry.host)]
-			for _, ip := range ips {
+			for _, ip := range dnsResults[normalizeSplitHost(entry.host)] {
 				if spawned >= maxProxyIPFissionIPs {
 					break
 				}
 				newTarget := formatProxyIPTarget(ip, entry)
-				newVal := strings.Replace(c.origVal, c.rawParam, newTarget, 1)
+				newVal := strings.Replace(origVal, match[1], newTarget, 1)
 
-				cloned := maps.Clone(c.mapping)
+				cloned := maps.Clone(mapping)
 				delete(cloned, "history_score")
 				if fromLocalHistory {
 					delete(cloned, "sub_url")
 					delete(cloned, "sub_tag")
 				}
-				newOpts := maps.Clone(c.opts)
-				newOpts[c.fieldKey] = newVal
-				cloned[c.optKey] = newOpts
+				newOpts := maps.Clone(opts)
+				newOpts[fieldKey] = newVal
+				cloned[optKey] = newOpts
 				cloned["name"] = fmt.Sprintf("%s#%s", baseName, ip)
 
-				key := splitDedupKey(cloned)
-				if _, exists := existingKeys[key]; !exists {
-					existingKeys[key] = struct{}{}
+				if deduper == nil || deduper.Add(cloned) {
 					extra = append(extra, cloned)
 					spawned++
 				}
@@ -764,59 +920,48 @@ func preserveDomainMetadataOnServerSplit(cloned map[string]any, origServer strin
 	}
 }
 
-func expandServerNodes(proxies []map[string]any, scanCount int, existingKeys map[string]struct{}, dnsResults map[string][]string) ([]map[string]any, int) {
-	type serverCandidate struct {
-		mapping map[string]any
-		server  string
-	}
-
+func expandServerNodes(proxies []map[string]any, scanCount int, deduper *splitNodeDeduper, dnsResults map[string][]string) ([]map[string]any, int) {
 	if scanCount > len(proxies) {
 		scanCount = len(proxies)
 	}
-	var candidates []serverCandidate
-	for _, p := range proxies[:scanCount] {
-		srv, _ := p["server"].(string)
-		srv = strings.TrimSpace(srv)
-		trimmed := strings.TrimPrefix(strings.TrimSuffix(srv, "]"), "[")
-		if srv == "" || strings.EqualFold(srv, "localhost") || net.ParseIP(trimmed) != nil {
-			continue
-		}
-		candidates = append(candidates, serverCandidate{
-			mapping: p,
-			server:  srv,
-		})
-	}
-
-	if len(candidates) == 0 {
+	if scanCount == 0 {
 		return proxies, 0
 	}
 
-	extra := make([]map[string]any, 0, len(candidates)*2)
-	for _, c := range candidates {
-		ips := dnsResults[normalizeSplitHost(c.server)]
+	// 不再为百万节点额外建立 serverCandidate 切片（约 24 MB 以上的临时数据）；
+	// 直接遍历原始区间，新增节点仍暂存到 extra，避免扩容影响遍历范围。
+	var extra []map[string]any
+	for i := 0; i < scanCount; i++ {
+		mapping := proxies[i]
+		server, _ := mapping["server"].(string)
+		server = strings.TrimSpace(server)
+		trimmed := strings.TrimPrefix(strings.TrimSuffix(server, "]"), "[")
+		if server == "" || strings.EqualFold(server, "localhost") || net.ParseIP(trimmed) != nil {
+			continue
+		}
+
+		ips := dnsResults[normalizeSplitHost(server)]
 		if len(ips) == 0 {
 			continue
 		}
 
-		subURL, _ := c.mapping["sub_url"].(string)
+		subURL, _ := mapping["sub_url"].(string)
 		fromLocalHistory := proxyutils.IsLocalHistorySource(subURL)
-		baseName := cleanSplitBaseName(c.mapping)
+		baseName := cleanSplitBaseName(mapping)
 
 		for _, ip := range ips {
-			cloned := maps.Clone(c.mapping)
+			cloned := maps.Clone(mapping)
 			delete(cloned, "history_score")
 			if fromLocalHistory {
 				delete(cloned, "sub_url")
 				delete(cloned, "sub_tag")
 			}
-			preserveDomainMetadataOnServerSplit(cloned, c.server)
+			preserveDomainMetadataOnServerSplit(cloned, server)
 			// mihomo 的 server 字段对 IPv6 不带中括号。
 			cloned["server"] = ip
 			cloned["name"] = fmt.Sprintf("%s#%s", baseName, ip)
 
-			key := splitDedupKey(cloned)
-			if _, exists := existingKeys[key]; !exists {
-				existingKeys[key] = struct{}{}
+			if deduper == nil || deduper.Add(cloned) {
 				extra = append(extra, cloned)
 			}
 		}
