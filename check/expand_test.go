@@ -14,6 +14,35 @@ import (
 	"github.com/metacubex/mihomo/component/resolver"
 )
 
+func TestSplitDNSProgressReporterResetsWhenPhaseChanges(t *testing.T) {
+	setSplitDNSProgress("idle", 0, 0, 0)
+	reporter := &splitDNSProgressReporter{}
+
+	reporter.report("裂变 DNS 解析", 100, 100, 20)
+	if got := Progress.Load(); got != 100 {
+		t.Fatalf("first-pass progress = %d, want 100", got)
+	}
+
+	reporter.report("裂变 DNS 补充", 0, 40, 20)
+	if got := Progress.Load(); got != 0 {
+		t.Fatalf("retry progress after phase reset = %d, want 0", got)
+	}
+	if got := ProxyCount.Load(); got != 40 {
+		t.Fatalf("retry total = %d, want 40", got)
+	}
+	if got := Available.Load(); got != 20 {
+		t.Fatalf("retry available should retain first-pass hits: got %d, want 20", got)
+	}
+
+	reporter.report("裂变 DNS 补充", 12, 40, 23)
+	if got := Progress.Load(); got != 12 {
+		t.Fatalf("retry progress = %d, want 12", got)
+	}
+	if got := Available.Load(); got != 23 {
+		t.Fatalf("retry available = %d, want 23", got)
+	}
+}
+
 func TestSplitNodeDeduperUsesExactFields(t *testing.T) {
 	base := map[string]any{
 		"type": "vmess", "server": "node.example", "port": 443,

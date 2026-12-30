@@ -147,6 +147,28 @@ type splitDNSProbeResult struct {
 	latency   time.Duration
 }
 
+// splitDNSHostAttempts 记录单个域名已经实际派发过的上游。
+// bitset 使用 CAS，确保首轮并行派发的多个上游不会互相覆盖记录。
+type splitDNSHostAttempts struct {
+	mask    atomic.Uint64
+	extraMu sync.Mutex
+	extra   map[int]struct{}
+}
+
+func (a *splitDNSHostAttempts) snapshot(providerCount int) (uint64, map[int]struct{}) {
+	mask := a.mask.Load()
+	if providerCount <= 64 {
+		return mask, nil
+	}
+	a.extraMu.Lock()
+	extra := make(map[int]struct{}, len(a.extra))
+	for index := range a.extra {
+		extra[index] = struct{}{}
+	}
+	a.extraMu.Unlock()
+	return mask, extra
+}
+
 // splitDNSResolverPool 为裂变 DNS 提供多提供商均衡池。
 // 域名策略由完整 Mihomo ProxyResolver 原样处理；未命中策略的域名才进入提供商池。
 type splitDNSResolverPool struct {
@@ -160,7 +182,7 @@ type splitDNSResolverPool struct {
 	providerCount     int
 	defaultNext       atomic.Uint64
 	preferredNext     atomic.Uint64
-	hostAttempts      sync.Map // map[normalized host]uint64；超过 64 条上游时回退为 []int
+	hostAttempts      sync.Map // map[normalized host]*splitDNSHostAttempts
 	healthStates      []*splitDNSUpstreamHealth
 	fallbacks         atomic.Uint64
 	cooldownSkips     atomic.Uint64
@@ -604,19 +626,11 @@ func (p *splitDNSResolverPool) selectProviderIndexes(host string, retry bool) []
 	var usedMask uint64
 	var used map[int]struct{}
 	if previous, ok := p.hostAttempts.Load(host); ok {
-		if count <= 64 {
-			usedMask, _ = previous.(uint64)
-		} else if indexes, ok := previous.([]int); ok {
-			used = make(map[int]struct{}, len(indexes))
-			for _, index := range indexes {
-				used[index] = struct{}{}
-			}
+		if attempts, ok := previous.(*splitDNSHostAttempts); ok {
+			usedMask, used = attempts.snapshot(count)
 		}
 	}
-	usedCount := bits.OnesCount64(usedMask)
-	if count > 64 {
-		usedCount = len(used)
-	}
+	usedCount := bits.OnesCount64(usedMask) + len(used)
 	if retry && usedCount >= count {
 		return nil
 	}
@@ -637,7 +651,7 @@ func (p *splitDNSResolverPool) selectProviderIndexes(host string, retry bool) []
 		picked = make(map[int]struct{}, target)
 	}
 	isUsed := func(index int) bool {
-		if count <= 64 {
+		if index < 64 {
 			return usedMask&(uint64(1)<<uint(index)) != 0
 		}
 		_, exists := used[index]
@@ -687,50 +701,75 @@ func (p *splitDNSResolverPool) selectProviderIndexes(host string, retry bool) []
 	}
 
 	hasPreferred := len(p.preferred) == count
-	if !retry {
-		if hasPreferred {
-			pickFrom(true, true, true, &p.preferredNext, 1)
-			if len(selected) == 0 {
-				pickFrom(true, true, false, &p.preferredNext, 1)
-			}
+	if hasPreferred {
+		// 优先使用空闲的用户配置 / 加密通道；若这些通道已满载，先让其他空闲上游分担，
+		// 不要为了“优先”把所有域名持续排进同一批繁忙通道。
+		preferredLimit := target
+		if !retry {
+			preferredLimit = 1
 		}
-		pickFrom(false, true, true, &p.defaultNext, target)
-		pickFrom(false, true, false, &p.defaultNext, target)
-		pickFrom(false, false, false, &p.defaultNext, target)
-	} else {
-		if hasPreferred {
-			pickFrom(true, true, true, &p.preferredNext, target)
-			pickFrom(true, true, false, &p.preferredNext, target)
-		}
-		pickFrom(false, true, true, &p.defaultNext, target)
-		pickFrom(false, true, false, &p.defaultNext, target)
-		pickFrom(false, false, false, &p.defaultNext, target)
+		pickFrom(true, true, true, &p.preferredNext, preferredLimit)
 	}
+	// 先使用所有未尝试、未熔断且有空闲槽位的通道，再退化到繁忙通道，最后才使用冷却通道。
+	pickFrom(false, true, true, &p.defaultNext, target)
+	pickFrom(false, true, false, &p.defaultNext, target)
+	pickFrom(false, false, false, &p.defaultNext, target)
 
 	return selected
 }
 
+func (p *splitDNSResolverPool) hostAttemptSet(host string) *splitDNSHostAttempts {
+	value, _ := p.hostAttempts.LoadOrStore(host, &splitDNSHostAttempts{})
+	attempts, _ := value.(*splitDNSHostAttempts)
+	return attempts
+}
+
 func (p *splitDNSResolverPool) markProviderAttempted(host string, index int) {
-	if len(p.defaultLookups) <= 64 {
-		var previous uint64
-		if value, ok := p.hostAttempts.Load(host); ok {
-			previous, _ = value.(uint64)
-		}
-		p.hostAttempts.Store(host, previous|(uint64(1)<<uint(index)))
+	if index < 0 {
 		return
 	}
-
-	previous, _ := p.hostAttempts.Load(host)
-	indexes, _ := previous.([]int)
-	for _, existing := range indexes {
-		if existing == index {
-			return
+	attempts := p.hostAttemptSet(host)
+	if index < 64 {
+		bit := uint64(1) << uint(index)
+		for {
+			previous := attempts.mask.Load()
+			if previous&bit != 0 || attempts.mask.CompareAndSwap(previous, previous|bit) {
+				return
+			}
 		}
 	}
-	next := make([]int, len(indexes)+1)
-	copy(next, indexes)
-	next[len(indexes)] = index
-	p.hostAttempts.Store(host, next)
+	attempts.extraMu.Lock()
+	if attempts.extra == nil {
+		attempts.extra = make(map[int]struct{})
+	}
+	attempts.extra[index] = struct{}{}
+	attempts.extraMu.Unlock()
+}
+
+func (p *splitDNSResolverPool) unmarkProviderAttempted(host string, index int) {
+	if index < 0 {
+		return
+	}
+	value, ok := p.hostAttempts.Load(host)
+	if !ok {
+		return
+	}
+	attempts, ok := value.(*splitDNSHostAttempts)
+	if !ok {
+		return
+	}
+	if index < 64 {
+		bit := uint64(1) << uint(index)
+		for {
+			previous := attempts.mask.Load()
+			if previous&bit == 0 || attempts.mask.CompareAndSwap(previous, previous&^bit) {
+				return
+			}
+		}
+	}
+	attempts.extraMu.Lock()
+	delete(attempts.extra, index)
+	attempts.extraMu.Unlock()
 }
 
 type splitDNSProviderResult struct {
@@ -751,12 +790,18 @@ func (p *splitDNSResolverPool) lookupProviderPair(ctx context.Context, host stri
 	results := make(chan splitDNSProviderResult, len(indexes))
 	for _, index := range indexes {
 		lookup := p.defaultLookups[index]
+		if lookup == nil {
+			results <- splitDNSProviderResult{index: index, err: errSplitDNSLaneUnavailable}
+			continue
+		}
+		// 先记录已派发上游：父任务可能先超时退出结果收集，不能因此丢失首轮尝试记录。
+		p.markProviderAttempted(host, index)
 		go func(index int, lookup splitDNSLookupFunc) {
-			if lookup == nil {
-				results <- splitDNSProviderResult{index: index, err: errSplitDNSLaneUnavailable}
-				return
-			}
 			addrs, err := lookup(queryCtx, host)
+			// 冷却/通道不可用代表没有实际发起 DNS 查询，保留该通道供后续补充尝试。
+			if errors.Is(err, errSplitDNSUpstreamCooling) || errors.Is(err, errSplitDNSLaneUnavailable) {
+				p.unmarkProviderAttempted(host, index)
+			}
 			results <- splitDNSProviderResult{index: index, addrs: addrs, err: err}
 		}(index, lookup)
 	}
@@ -767,13 +812,6 @@ func (p *splitDNSResolverPool) lookupProviderPair(ctx context.Context, host stri
 	for range indexes {
 		select {
 		case result := <-results:
-			// 只有真正向 DNS 上游发起了请求并结束的通道才计为已尝试，
-			// 被取消、冷却跳过或不可用的通道不占位，确保后续还能被补充轮调度。
-			if !errors.Is(result.err, context.Canceled) &&
-				!errors.Is(result.err, errSplitDNSUpstreamCooling) &&
-				!errors.Is(result.err, errSplitDNSLaneUnavailable) {
-				p.markProviderAttempted(host, result.index)
-			}
 			usable := len(filterAndMergeIPs(result.addrs, config.GlobalConfig.EnableIPv6, ipLimit)) > 0
 			if result.err == nil && usable {
 				return result.addrs, nil
@@ -856,14 +894,17 @@ func (p *splitDNSResolverPool) buildLookups(
 		state := health[index]
 		lookups[index] = func(ctx context.Context, host string) ([]netip.Addr, error) {
 			if index >= len(p.lanes) || p.lanes[index] == nil || !p.lanes[index].Invalid() {
+				p.unmarkProviderAttempted(host, index)
 				return nil, errSplitDNSLaneUnavailable
 			}
 			if state.coolingDown(time.Now()) {
 				p.cooldownSkips.Add(1)
+				p.unmarkProviderAttempted(host, index)
 				return nil, errSplitDNSUpstreamCooling
 			}
 			release, err := state.tryAcquire(ctx)
 			if err != nil {
+				p.unmarkProviderAttempted(host, index)
 				return nil, err
 			}
 			defer release()

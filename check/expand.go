@@ -3,6 +3,7 @@ package check
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/maphash"
 	"log/slog"
@@ -26,12 +27,12 @@ const (
 	maxProxyIPFissionIPs        = 8
 	maxServerSplitIPs           = 8
 	maxSplitDNSConcurrency      = 512
-	maxSplitDNSRetryConcurrency = 256
+	maxSplitDNSRetryConcurrency = 384
 	splitDNSProvidersPerPass    = 2
 	splitDNSRetryProviders      = 3
 	splitDNSWorkersPerProvider  = 40
 	splitDNSLookupTimeout       = 3500 * time.Millisecond
-	splitDNSRetryTimeout        = 4500 * time.Millisecond
+	splitDNSRetryTimeout        = 2 * time.Second
 )
 
 var (
@@ -43,6 +44,60 @@ type proxyIPEntry struct {
 	host string
 	port string
 	sep  string
+}
+
+// setSplitDNSProgress 在切换阶段时先写入计数，再发布阶段名，避免 UI 读到新阶段名和旧阶段的 100%。
+func setSplitDNSProgress(stepName string, done, total, available int) {
+	if total < 0 {
+		total = 0
+	}
+	if done < 0 {
+		done = 0
+	}
+	if available < 0 {
+		available = 0
+	}
+	ProxyCount.Store(uint32(total))
+	Progress.Store(uint32(done))
+	Available.Store(uint32(available))
+	CurrentStepName.Store(stepName)
+}
+
+// storeSplitDNSProgressMax 防止并发 Worker 的回调乱序，导致进度数值倒退。
+func storeSplitDNSProgressMax(target *atomic.Uint32, value uint32) {
+	for {
+		current := target.Load()
+		if value <= current || target.CompareAndSwap(current, value) {
+			return
+		}
+	}
+}
+
+// splitDNSProgressReporter 只在同一阶段内保证进度单调；切换阶段时重新初始化计数。
+// 首轮与补充轮的总数不同，不能把首轮的 100% 带入补充轮。
+type splitDNSProgressReporter struct {
+	mu       sync.Mutex
+	stepName string
+}
+
+func (r *splitDNSProgressReporter) report(stepName string, done, total, available int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stepName != stepName {
+		r.stepName = stepName
+		setSplitDNSProgress(stepName, done, total, available)
+		return
+	}
+	if total < 0 {
+		total = 0
+	}
+	if available < 0 {
+		available = 0
+	}
+	ProxyCount.Store(uint32(total))
+	storeSplitDNSProgressMax(&Progress, uint32(max(0, done)))
+	storeSplitDNSProgressMax(&Available, uint32(available))
+	CurrentStepName.Store(stepName)
 }
 
 // expandSplitNodes 根据配置执行 ProxyIP 裂变和 Server 域名裂变，保留所有原始节点，
@@ -57,13 +112,14 @@ func expandSplitNodes(proxies []map[string]any) []map[string]any {
 
 	origCount := len(proxies)
 
-	// 先合并收集所有裂变 DNS 任务，再交给同一个高并发池处理。
-	// 这样 ProxyIP、Server、CrossSplit 共享 Resolver、并发预算和本轮成功/失败缓存。
-	CurrentStepName.Store("裂变 DNS 解析")
+	// 域名收集、整理、实际解析分开显示，不能沿用 DNS 上游预探测阶段的 100% 进度。
+	setSplitDNSProgress("收集裂变域名", 0, origCount, 0)
 	proxyIPHosts, serverHosts := collectSplitDNSHostGroups(proxies, origCount)
-	// 两组分别去重后直接合并；最终去重由解析入口统一完成，避免再额外建立一份
-	// 与域名总量等大的 merge map。
-	dnsHosts := make([]string, 0, len(proxyIPHosts)+len(serverHosts))
+
+	// 两组域名先合并，再由解析入口统一规范化去重；避免建立两份大规模去重索引。
+	rawHostCount := len(proxyIPHosts) + len(serverHosts)
+	setSplitDNSProgress("整理裂变域名", 0, rawHostCount, 0)
+	dnsHosts := make([]string, 0, rawHostCount)
 	dnsHosts = append(dnsHosts, proxyIPHosts...)
 	dnsHosts = append(dnsHosts, serverHosts...)
 	dnsResults := resolveSplitDNSHosts(dnsHosts)
@@ -80,33 +136,44 @@ func expandSplitNodes(proxies []map[string]any) []map[string]any {
 	// 在创建百万级节点去重索引前主动回收，避免 DNS 阶段的临时堆对象与裂变索引叠加。
 	// dnsResults 仍然保留，因为后续 ProxyIP / Server 裂变还需要使用它。
 	if origCount >= largeNodeThreshold {
+		setSplitDNSProgress("整理 DNS 临时内存", 0, 0, 0)
 		debug.FreeOSMemory()
 		logLargeNodeMemory("DNS 解析后回收临时内存", origCount)
 	}
 
 	// DNS 阶段可能持续较长时间。百万节点的去重索引不应在这段时间常驻内存；
 	// 只有确实解析到可用 IP 时，才在裂变前构建一次，并由两种裂变共享。
-	var deduper *splitNodeDeduper
-	dedupStarted := time.Now()
+	var hasResolvedIP bool
 	for _, ips := range dnsResults {
 		if len(ips) > 0 {
-			deduper = newSplitNodeDeduper(origCount)
-			for _, p := range proxies {
-				deduper.Add(p)
-			}
+			hasResolvedIP = true
 			break
+		}
+	}
+	var deduper *splitNodeDeduper
+	dedupStarted := time.Now()
+	if hasResolvedIP {
+		if origCount >= largeNodeThreshold {
+			setSplitDNSProgress("构建裂变去重索引", 0, origCount, 0)
+		}
+		deduper = newSplitNodeDeduper(origCount)
+		for index, p := range proxies {
+			deduper.Add(p)
+			if origCount >= largeNodeThreshold && (index%4096 == 4095 || index+1 == origCount) {
+				storeSplitDNSProgressMax(&Progress, uint32(index+1))
+			}
 		}
 	}
 	if deduper == nil {
 		return proxies
 	}
 	if origCount >= largeNodeThreshold {
-		slog.Info("裂变去重索引完成", "节点", origCount, "耗时", time.Since(dedupStarted).Round(time.Millisecond))
+		slog.Debug("裂变去重索引完成", "节点", origCount, "耗时", time.Since(dedupStarted).Round(time.Millisecond))
 		logLargeNodeMemory("裂变去重索引后", origCount)
 	}
 
 	if config.GlobalConfig.ProxyIPSplit {
-		CurrentStepName.Store("ProxyIP 裂变")
+		setSplitDNSProgress("ProxyIP 裂变", 0, 0, 0)
 		phaseStarted := time.Now()
 		var added int
 		proxies, added = expandProxyIPNodes(proxies, origCount, deduper, dnsResults)
@@ -114,13 +181,13 @@ func expandSplitNodes(proxies []map[string]any) []map[string]any {
 			slog.Info("ProxyIP 裂变新增节点", "新增", added, "总数量", len(proxies))
 		}
 		if origCount >= largeNodeThreshold {
-			slog.Info("ProxyIP 域名裂变处理完成", "扫描节点", origCount, "新增", added, "耗时", time.Since(phaseStarted).Round(time.Millisecond))
+			slog.Debug("ProxyIP 域名裂变处理完成", "扫描节点", origCount, "新增", added, "耗时", time.Since(phaseStarted).Round(time.Millisecond))
 			logLargeNodeMemory("ProxyIP 裂变后", len(proxies))
 		}
 	}
 
 	if config.GlobalConfig.ServerSplit {
-		CurrentStepName.Store("Server 裂变")
+		setSplitDNSProgress("Server 裂变", 0, 0, 0)
 		scanCount := origCount
 		if config.GlobalConfig.CrossSplit {
 			// 开启级联裂变时，同时扫描前面 ProxyIP 裂变出的新节点，做乘积展开。
@@ -133,7 +200,7 @@ func expandSplitNodes(proxies []map[string]any) []map[string]any {
 			slog.Info("Server 域名裂变新增节点", "新增", added, "总数量", len(proxies))
 		}
 		if origCount >= largeNodeThreshold {
-			slog.Info("Server 域名裂变处理完成", "扫描节点", scanCount, "新增", added, "耗时", time.Since(phaseStarted).Round(time.Millisecond))
+			slog.Debug("Server 域名裂变处理完成", "扫描节点", scanCount, "新增", added, "耗时", time.Since(phaseStarted).Round(time.Millisecond))
 			logLargeNodeMemory("Server 裂变后", len(proxies))
 		}
 	}
@@ -418,7 +485,7 @@ func collectSplitDNSHostGroups(proxies []map[string]any, scanCount int) (proxyIP
 		*target = append(*target, host)
 	}
 
-	for _, mapping := range proxies[:scanCount] {
+	for index, mapping := range proxies[:scanCount] {
 		if config.GlobalConfig.ProxyIPSplit {
 			_, _, _, origVal := extractProxyIPOpt(mapping)
 			if origVal != "" {
@@ -435,6 +502,9 @@ func collectSplitDNSHostGroups(proxies []map[string]any, scanCount int) (proxyIP
 			if !strings.EqualFold(server, "localhost") {
 				addHost(&serverHosts, serverSeen, server)
 			}
+		}
+		if index%4096 == 4095 || index+1 == scanCount {
+			storeSplitDNSProgressMax(&Progress, uint32(index+1))
 		}
 	}
 	return proxyIPHosts, serverHosts
@@ -471,7 +541,9 @@ func splitDNSWorkerBudgets(providers int) (first, retry int) {
 		return 128, 64
 	}
 	first = min(maxSplitDNSConcurrency, max(128, providers*splitDNSWorkersPerProvider))
-	retry = min(maxSplitDNSRetryConcurrency, max(64, first/2))
+	// 补充轮每个域名最多并发查询 3 家未尝试上游，按首轮的 75% 分配 Worker，
+	// 让每家上游的平均并发压力接近首轮，同时受每上游并发槽位限制。
+	retry = min(maxSplitDNSRetryConcurrency, max(96, first*3/4))
 	return first, retry
 }
 
@@ -479,7 +551,16 @@ func splitDNSWorkerBudgets(providers int) (first, retry int) {
 // 普通域名每轮并行查询多个健康提供商；失败项第二轮更换未尝试的上游并补充。
 // 命中 proxy-server-nameserver-policy 的域名始终交给 Mihomo 原生 Resolver。
 func resolveSplitDNSHosts(hosts []string) map[string][]string {
-	if len(hosts) == 0 {
+	uniqueHosts := uniqueSplitDNSHostsWithProgress(hosts, func(done, total int) {
+		ProxyCount.Store(uint32(total))
+		storeSplitDNSProgressMax(&Progress, uint32(done))
+	})
+	setSplitDNSProgress("裂变 DNS 解析", 0, 0, 0)
+	return resolveUniqueSplitDNSHosts(uniqueHosts)
+}
+
+func resolveUniqueSplitDNSHosts(uniqueHosts []string) map[string][]string {
+	if len(uniqueHosts) == 0 {
 		return make(map[string][]string)
 	}
 	fallbackResolver := splitDNSFallbackResolver()
@@ -499,15 +580,11 @@ func resolveSplitDNSHosts(hosts []string) map[string][]string {
 	providers, _, _ := splitDNSPoolStats()
 	firstWorkers, retryWorkers := splitDNSWorkerBudgets(providers)
 
-	onProgress := func(stepName string, done, total, available int) {
-		CurrentStepName.Store(stepName)
-		ProxyCount.Store(uint32(total))
-		Progress.Store(uint32(done))
-		Available.Store(uint32(available))
-	}
+	progressReporter := &splitDNSProgressReporter{}
+	onProgress := progressReporter.report
 
-	resolved, stats := resolveSplitDNSHostsWithRetryProgress(
-		hosts,
+	resolved, stats := resolveUniqueSplitDNSHostsWithRetryProgress(
+		uniqueHosts,
 		firstWorkers,
 		retryWorkers,
 		config.GlobalConfig.EnableIPv6,
@@ -533,7 +610,9 @@ func resolveSplitDNSHosts(hosts []string) map[string][]string {
 		"耗时", time.Since(started).Round(time.Millisecond))
 	slog.Debug("裂变 DNS 调度", "待补充", stats.retryCandidates,
 		"完整Resolver", fallbacks, "熔断跳过", cooldownSkips,
-		"补充并发", stats.retryWorkers)
+		"补充并发", stats.retryWorkers,
+		"首轮超时", stats.firstTimeouts,
+		"补充超时", stats.retryTimeouts)
 	return resolved
 }
 
@@ -546,8 +625,10 @@ type splitDNSResolveStats struct {
 	total            int
 	firstSuccess     int
 	definitiveMisses int
+	firstTimeouts    int
 	retryCandidates  int
 	retrySuccess     int
+	retryTimeouts    int
 	finalFailures    int
 	firstWorkers     int
 	retryWorkers     int
@@ -558,18 +639,24 @@ type splitDNSResolveStats struct {
 type splitDNSProgressFunc func(stepName string, done, total, available int)
 
 func uniqueSplitDNSHosts(hosts []string) []string {
+	return uniqueSplitDNSHostsWithProgress(hosts, nil)
+}
+
+func uniqueSplitDNSHostsWithProgress(hosts []string, onProgress func(done, total int)) []string {
 	uniqueHosts := make([]string, 0, len(hosts))
 	seen := make(map[string]struct{}, len(hosts))
-	for _, host := range hosts {
+	total := len(hosts)
+	for index, host := range hosts {
 		host = normalizeSplitHost(host)
-		if host == "" {
-			continue
+		if host != "" {
+			if _, ok := seen[host]; !ok {
+				seen[host] = struct{}{}
+				uniqueHosts = append(uniqueHosts, host)
+			}
 		}
-		if _, ok := seen[host]; ok {
-			continue
+		if onProgress != nil && (index%256 == 255 || index+1 == total) {
+			onProgress(index+1, total)
 		}
-		seen[host] = struct{}{}
-		uniqueHosts = append(uniqueHosts, host)
 	}
 	return uniqueHosts
 }
@@ -631,13 +718,13 @@ func runSplitDNSBatchWithProgress(
 
 				if onProgress != nil {
 					done := int(doneCount.Add(1))
-					var avail int
 					if len(ips) > 0 {
-						avail = int(availCnt.Add(1))
-					} else {
-						avail = int(availCnt.Load())
+						availCnt.Add(1)
 					}
-					onProgress(stepName, done, total, avail)
+					// 大规模域名只需周期性刷新进度；最后一个任务完成时始终推送精确 100%。
+					if done%16 == 0 || done == total {
+						onProgress(stepName, done, total, int(availCnt.Load()))
+					}
 				}
 			}
 		})
@@ -689,6 +776,21 @@ func resolveSplitDNSHostsWithRetryProgress(
 	onProgress splitDNSProgressFunc,
 ) (map[string][]string, splitDNSResolveStats) {
 	uniqueHosts := uniqueSplitDNSHosts(hosts)
+	return resolveUniqueSplitDNSHostsWithRetryProgress(
+		uniqueHosts, maxWorkers, retryWorkers, enableIPv6, lookup, retryLookup, prepareRetry, onProgress,
+	)
+}
+
+func resolveUniqueSplitDNSHostsWithRetryProgress(
+	uniqueHosts []string,
+	maxWorkers int,
+	retryWorkers int,
+	enableIPv6 bool,
+	lookup func(context.Context, string) ([]netip.Addr, error),
+	retryLookup func(context.Context, string) ([]netip.Addr, error),
+	prepareRetry func(),
+	onProgress splitDNSProgressFunc,
+) (map[string][]string, splitDNSResolveStats) {
 	randomizeSplitDNSHostOrder(uniqueHosts)
 	resolved := make(map[string][]string, min(len(uniqueHosts), 4096))
 	stats := splitDNSResolveStats{total: len(uniqueHosts)}
@@ -707,6 +809,9 @@ func resolveSplitDNSHostsWithRetryProgress(
 	for index, host := range uniqueHosts {
 		result := firstResults[index]
 		ips := result.ips
+		if errors.Is(result.err, context.DeadlineExceeded) {
+			stats.firstTimeouts++
+		}
 		if len(ips) > 0 {
 			resolved[host] = ips
 			stats.firstSuccess++
@@ -735,17 +840,29 @@ func resolveSplitDNSHostsWithRetryProgress(
 			retryLookup = lookup
 		}
 		retryStarted := time.Now()
+		retryProgress := onProgress
+		if onProgress != nil {
+			// 补充轮显示累计命中，避免阶段切换时可用数量突然归零。
+			retryProgress = func(stepName string, done, total, available int) {
+				onProgress(stepName, done, total, stats.firstSuccess+available)
+			}
+		}
 		secondResults, retryWorkerCount := runSplitDNSBatchWithProgress(
-			retryHosts, retryWorkers, splitDNSRetryTimeout, enableIPv6, retryLookup, onProgress, "裂变 DNS 补充",
+			retryHosts, retryWorkers, splitDNSRetryTimeout, enableIPv6, retryLookup, retryProgress, "裂变 DNS 补充",
 		)
 		stats.retryDuration = time.Since(retryStarted)
 		stats.retryWorkers = retryWorkerCount
 		for index, host := range retryHosts {
 			result := secondResults[index]
 			ips := result.ips
+			if errors.Is(result.err, context.DeadlineExceeded) {
+				stats.retryTimeouts++
+			}
 			if len(ips) > 0 {
 				resolved[host] = ips
 				stats.retrySuccess++
+			} else if isDefinitiveSplitDNSMiss(result.err) {
+				stats.definitiveMisses++
 			}
 		}
 		secondResults = nil

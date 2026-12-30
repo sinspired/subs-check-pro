@@ -240,7 +240,7 @@ func shuffleProxyNodes(items []map[string]any, cfg proxyutils.ShuffleConfig) pro
 	cfg.Passes = 1
 	cfg.ScanLimit = 32
 	cfg.MinSpacing = 32
-	slog.Info("大规模节点采用分块乱序", "节点", len(items), "分块大小", largeShuffleChunkSize, "最小间距", cfg.MinSpacing, "搜索范围", cfg.ScanLimit)
+	slog.Debug("大规模节点采用分块乱序", "节点", len(items), "分块大小", largeShuffleChunkSize, "最小间距", cfg.MinSpacing, "搜索范围", cfg.ScanLimit)
 	for start := 0; start < len(items); start += largeShuffleChunkSize {
 		end := min(start+largeShuffleChunkSize, len(items))
 		proxyutils.SmartShuffleByServer(items[start:end], cfg)
@@ -254,7 +254,7 @@ func logLargeNodeMemory(stage string, nodeCount int) {
 	}
 	var stats runtime.MemStats
 	runtime.ReadMemStats(&stats)
-	slog.Info("大规模节点内存",
+	slog.Debug("大规模节点内存",
 		"阶段", stage,
 		"节点数", nodeCount,
 		"Go堆分配MB", stats.HeapAlloc>>20,

@@ -205,6 +205,99 @@ func TestSecondPassUsesDifferentProviderPair(t *testing.T) {
 	}
 }
 
+func TestBusyPreferredProviderDoesNotBlockOtherAvailableLanes(t *testing.T) {
+	busy := &splitDNSUpstreamHealth{slots: make(chan struct{}, 1)}
+	busy.slots <- struct{}{}
+	pool := &splitDNSResolverPool{
+		defaultLookups: make([]splitDNSLookupFunc, 3),
+		preferred:      []bool{true, false, false},
+		healthStates:   []*splitDNSUpstreamHealth{busy, {}, {}},
+	}
+	selected := pool.selectProviderIndexes("balanced.example", false)
+	if len(selected) != 2 {
+		t.Fatalf("selected %v, want two available providers", selected)
+	}
+	for _, index := range selected {
+		if index == 0 {
+			t.Fatalf("busy preferred provider was selected despite available alternatives: %v", selected)
+		}
+	}
+}
+
+func TestTimedOutFirstPassMarksDispatchedProvidersForRetry(t *testing.T) {
+	var calls [4]atomic.Int32
+	started := make(chan int, 2)
+	lookups := make([]splitDNSLookupFunc, len(calls))
+	for index := range lookups {
+		index := index
+		lookups[index] = func(ctx context.Context, _ string) ([]netip.Addr, error) {
+			calls[index].Add(1)
+			if index < 2 {
+				started <- index
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return []netip.Addr{netip.MustParseAddr("203.0.113.30")}, nil
+		}
+	}
+	pool := &splitDNSResolverPool{defaultLookups: lookups}
+
+	firstCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := pool.lookupProviderPair(firstCtx, "timeout.example", false)
+		firstDone <- err
+	}()
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(250 * time.Millisecond):
+			cancel()
+			t.Fatal("first-pass provider lookup did not start")
+		}
+	}
+	cancel()
+	if err := <-firstDone; err == nil {
+		t.Fatal("first provider pair should time out")
+	}
+
+	ips, err := pool.lookupProviderPair(context.Background(), "timeout.example", true)
+	if err != nil {
+		t.Fatalf("retry with unused providers failed: %v", err)
+	}
+	if len(ips) != 1 || ips[0] != netip.MustParseAddr("203.0.113.30") {
+		t.Fatalf("retry result = %v", ips)
+	}
+	if calls[0].Load() != 1 || calls[1].Load() != 1 {
+		t.Fatalf("timed-out providers were incorrectly queried again: calls=(%d,%d)", calls[0].Load(), calls[1].Load())
+	}
+	if calls[2].Load()+calls[3].Load() == 0 {
+		t.Fatal("retry did not dispatch any previously unused provider")
+	}
+}
+
+func TestProviderAttemptTrackingSupportsMoreThan64Providers(t *testing.T) {
+	lookups := make([]splitDNSLookupFunc, 65)
+	for index := range lookups {
+		lookups[index] = func(context.Context, string) ([]netip.Addr, error) {
+			return nil, errors.New("temporary failure")
+		}
+	}
+	pool := &splitDNSResolverPool{defaultLookups: lookups}
+	for _, index := range []int{0, 1, 64} {
+		pool.markProviderAttempted("many.example", index)
+	}
+	selected := pool.selectProviderIndexes("many.example", true)
+	for _, index := range selected {
+		if index == 0 || index == 1 || index == 64 {
+			t.Fatalf("already attempted provider %d selected again: %v", index, selected)
+		}
+	}
+	if len(selected) != splitDNSRetryProviders {
+		t.Fatalf("selected %d providers, want %d: %v", len(selected), splitDNSRetryProviders, selected)
+	}
+}
+
 func TestCoolingDownLaneIsNotMarkedAttempted(t *testing.T) {
 	cooling := true
 	pool := &splitDNSResolverPool{
