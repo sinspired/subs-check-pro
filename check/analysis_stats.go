@@ -22,7 +22,7 @@ var (
 	reCFInconsistent = regexp.MustCompile(`(?:^|[^A-Z])([A-Z]{2})\x{2070}`)
 
 	// CF 节点 (一致/Relay): 匹配 HK¹, SG⁺, HK¹⁺
-	reCFConsistent = regexp.MustCompile(`(?:^|[^A-Z])([A-Z]{2})[\x{00B9}\x{00B3}-\x{2079}\x{207A}]+`)
+	reCFConsistent = regexp.MustCompile(`(?:^|[^A-Z])([A-Z]{2})[\x{00B9}\x{00B3}\x{2074}-\x{2079}\x{207A}]+`)
 
 	// CF 节点 (被墙/受限): 匹配 HK⁻¹
 	reCFBlock = regexp.MustCompile(`(?:^|[^A-Z])([A-Z]{2})\x{207B}\x{00B9}`)

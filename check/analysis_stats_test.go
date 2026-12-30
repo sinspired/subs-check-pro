@@ -674,3 +674,30 @@ func TestCloudflareTraceIPRejectsPrivateAndInvalidAddresses(t *testing.T) {
 		}
 	}
 }
+
+func TestCFRegexIgnoresMediaSuperscriptsAndSeparators(t *testing.T) {
+	shouldNotMatchCFConsistent := []string{
+		"🇭🇰 HK² | 1.2MB/s | YTˣ | GMˀ | CLˀ",
+		"🇺🇸 US⁻¹ | YT-CNˣ | GMˀ-US | CLˀ-CA",
+		"节点 | YTˣ | YT-CNˣ | GM⁻ˀ",
+		"HK·01 | US–02",
+		"US⁰",
+	}
+	for _, name := range shouldNotMatchCFConsistent {
+		if m := reCFConsistent.FindStringSubmatch(name); len(m) > 0 {
+			t.Errorf("reCFConsistent unexpectedly matched %q in %q", m[0], name)
+		}
+	}
+
+	shouldMatch := map[string]string{
+		"🇭🇰 HK¹⁺ | YTˣ":    "HK",
+		"🇸🇬 SG⁺ | CLˀ":     "SG",
+		"🇭🇰 HK¹-US⁰ | YTˣ": "HK",
+	}
+	for name, want := range shouldMatch {
+		m := reCFConsistent.FindStringSubmatch(name)
+		if len(m) <= 1 || m[1] != want {
+			t.Errorf("reCFConsistent(%q) = %v, want %q", name, m, want)
+		}
+	}
+}
